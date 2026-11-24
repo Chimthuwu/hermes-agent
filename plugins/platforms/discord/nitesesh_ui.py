@@ -1,13 +1,17 @@
-"""The /sesh + /nitesesh interactive Discord panel (rebuild of the Oct 2026 UI).
+"""The /sesh + /nitesesh interactive Discord panel (rebuild of the Nov 2026 UI).
 
 Lives as a standalone file on purpose: Hermes updates never touch it. The only
 integration point is a try/except hook in DiscordAdapter._register_slash_commands
 (see Z:/HERMES/.hermes/nitesesh/REAPPLY.md). If this file is missing the panel is
 gone; if the hook is dropped the panel is gone. Restore both after `hermes update`.
 
-Panel behaviour:
-  /sesh      -> project picker embed: tick ALL projects (pagination), Start run / Cancel.
-  /nitesesh  -> settings + schedule embed with dropdowns to change them live.
+Panel behaviour (user spec 2026-11-24):
+  /sesh      -> ONE embed listing EVERY project (numbered), no pagination.
+                3 project modals (1-15 / 16-30 / 31+) tick/untick by number.
+                Settings, Model and Fallbacks each open their own modal.
+  /nitesesh  -> status embed.
+Views never exceed 5 rows (Discord hard cap) - the old 7-row SettingsView threw
+on send, which is why the Settings button appeared dead.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,14 +38,15 @@ SETTINGS_PATH = "Z:/HERMES/.hermes/nitesesh/settings.json"
 DISCOVER_SCRIPT = "Z:/HERMES/.hermes/scripts/discover-todo-projects.py"
 RUNNER_SCRIPT = "Z:/HERMES/.hermes/scripts/nitesesh-run.py"
 RUNS_DIR = "Z:/HERMES/.hermes/nitesesh/runs"
-PAGE_SIZE = 25  # Discord select-menu hard cap
+MODAL_SPAN = 15  # projects covered by each project modal (3 modals = 45)
+
 
 # ---------------------------------------------------------------------------
 # project enumeration: list EVERY git repo under roots + extra_projects,
 # whether or not it has a todo file (the discovery script drops no-todo repos).
 # ---------------------------------------------------------------------------
 
-def _load_settings() -> Dict[str, Any]:
+def _load_settings() -> dict[str, Any]:
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
             return json.load(fh)
@@ -49,68 +55,112 @@ def _load_settings() -> Dict[str, Any]:
         return {}
 
 
-def _save_settings(settings: Dict[str, Any]) -> None:
+def _save_settings(settings: dict[str, Any]) -> None:
     with open(SETTINGS_PATH, "w", encoding="utf-8") as fh:
         json.dump(settings, fh, indent=2)
 
 
-def _open_tasks_for(proj_path: str) -> int:
-    """Reuse the discovery script's count when a todo exists; else 0."""
+def _git_out(path: str, *args: str) -> str:
     try:
-        out = subprocess.run(
-            [sys.executable, DISCOVER_SCRIPT],
-            capture_output=True, text=True, timeout=120, check=True,
-        )
-        data = json.loads(out.stdout)
-        for p in data.get("projects", []):
-            if p.get("path") == proj_path:
-                return p.get("open_tasks", 0)
-    except Exception as exc:
-        logger.warning("nitesesh_ui: discovery lookup failed: %s", exc)
-    return 0
+        r = subprocess.run(["git", "-C", path, *args], check=False, capture_output=True,
+                           text=True, timeout=15)
+        return r.stdout.strip()
+    except Exception:
+        return ""
 
 
-def _all_projects() -> List[Dict[str, Any]]:
-    """Enumerate every project folder: roots/* + extra_projects. Show git repos
-    even if they have no todo file (discovery script skips those)."""
+def _age_label(days_ago: Optional[int]) -> str:
+    if days_ago is None:
+        return "no commits"
+    if days_ago <= 0:
+        return "just now"
+    if days_ago == 1:
+        return "1d ago"
+    return f"{days_ago}d ago"
+
+
+def _scan_projects() -> list[dict[str, Any]]:
+    """Full project list: every git repo under roots (recursive) + extra_projects
+    + saved names, with open-task counts, last-commit age and dirty markers."""
     cfg = _load_settings()
     roots = cfg.get("roots") or ["Z:/github"]
     extra = cfg.get("extra_projects") or []
+    saved_names = [n for n in (cfg.get("projects") or []) if not str(n).startswith("##")]
 
-    candidates: List[Path] = []
-    seen: set[str] = set()
+    skip_names = {"node_modules", "__pycache__", "dist", "build", "release",
+                  ".git", ".venv", "venv", "build-target", "target", "assets"}
 
-    def add(p: Path) -> None:
-        key = str(p).lower()
-        if key in seen:
-            return
-        seen.add(key)
-        candidates.append(p)
-
+    # 1. recursive scan for git repos (depth<=4)
+    found: dict[str, Path] = {}
     for r in roots:
         root = Path(r)
-        if root.is_dir():
-            try:
-                for child in root.iterdir():
-                    if child.is_dir() and not child.name.startswith((".", "_")):
-                        add(child)
-            except OSError:
-                pass
-    for p in extra:
-        pp = Path(p)
-        if pp.is_dir():
-            add(pp)
+        if not root.is_dir():
+            continue
+        base_depth = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = len(Path(dirpath).parts) - base_depth
+            dirnames[:] = [d for d in dirnames
+                           if d not in skip_names and not d.startswith(".")]
+            if depth > 4:
+                dirnames[:] = []
+                continue
+            here = Path(dirpath)
+            if (here / ".git").exists():
+                found[str(here).lower()] = here
+                dirnames[:] = [d for d in dirnames if d not in ("plugins", "crates", "src", "lib")]
 
-    out: List[Dict[str, Any]] = []
-    for proj in sorted(candidates, key=lambda p: p.name.lower()):
+    # 2. extra_projects + saved settings names resolved to folders
+    for path in list(extra) + [None] * len(saved_names):
+        if path is not None:
+            pp = Path(path)
+            if pp.is_dir():
+                found[str(pp).lower()] = pp
+    for name in saved_names:
+        leaf = name.split("·")[-1].strip() if "·" in name else name
+        for r in roots:
+            root = Path(r)
+            if not root.is_dir():
+                continue
+            for dirpath, dirnames, _ in os.walk(root):
+                dirnames[:] = [d for d in dirnames
+                               if d not in skip_names and not d.startswith(".")]
+                if Path(dirpath).name.lower() == leaf.lower():
+                    found[str(dirpath).lower()] = Path(dirpath)
+                if len(Path(dirpath).parts) - len(root.parts) > 3:
+                    dirnames[:] = []
+
+    # 3. open-task counts from the discovery script (single call, path-keyed)
+    open_map: dict[str, int] = {}
+    try:
+        out = subprocess.run([sys.executable, DISCOVER_SCRIPT],
+                             capture_output=True, text=True, timeout=180, check=True)
+        for item in json.loads(out.stdout).get("projects", []):
+            open_map[str(Path(item["path"])).lower()] = int(item.get("open_tasks", 0))
+    except Exception as exc:
+        logger.warning("nitesesh_ui: discovery lookup failed: %s", exc)
+
+    # 4. git status + last-commit age per project
+    out: list[dict[str, Any]] = []
+    for key, proj in sorted(found.items()):
         is_git = (proj / ".git").exists()
-        open_n = _open_tasks_for(str(proj)) if is_git else 0
-        out.append({
-            "name": proj.name,
-            "path": str(proj),
-            "open_tasks": open_n,
-            "is_git": is_git,
-        })
+        open_n = open_map.get(str(proj).lower(), 0)
+        dirty, days = False, None
+        if is_git:
+            dirty = bool(_git_out(str(proj), "status", "--porcelain", "--untracked-files=no"))
+            ts = _git_out(str(proj), "log", "-1", "--format=%ct")
+            if ts.isdigit():
+                days = int(time.time() - int(ts)) // 86400
+        out.append({"name": proj.name, "path": str(proj), "open_tasks": open_n,
+                    "is_git": is_git, "dirty": dirty, "last_commit_days": days})
+
+    # 5. sort: recent activity first, no-commit / non-git at the bottom
+    def sort_key(item):
+        if not item["is_git"]:
+            return (2, 0)
+        if item["last_commit_days"] is None:
+            return (1, 0)
+        return (0, item["last_commit_days"])
+    out.sort(key=sort_key)
     return out
 
 
@@ -123,9 +173,23 @@ def _mask(name: str, reveal: bool) -> str:
     if len(parts) > 1:
         return "_".join(p[:4].upper() for p in parts)
     raw = parts[0] if parts else name
-    if len(raw) <= 5:
-        return raw.upper()
-    return f"{raw[:4].upper()}_{raw[-3:].upper()}"
+    if len(raw) < 8:
+        return raw
+    return f"{raw[:4]}…{raw[-3:]}"
+
+
+def _parse_nums(text: str) -> list[int]:
+    """'1,3 5-8' -> [1, 3, 5, 6, 7, 8]. Ignores junk."""
+    nums: list[int] = []
+    for tok in re.findall(r"\d+\s*(?:-\s*\d+)?", text or ""):
+        if "-" in tok:
+            a, b = tok.split("-")
+            lo, hi = int(a), int(b)
+            if lo <= hi and hi - lo <= 50:
+                nums.extend(range(lo, hi + 1))
+        else:
+            nums.append(int(tok))
+    return nums
 
 
 # ---------------------------------------------------------------------------
@@ -138,76 +202,62 @@ class SeshPanel:
     def __init__(self) -> None:
         self.selected: set[str] = set()
         self.reveal = False
-        self.page = 0
-        self.projects: List[Dict[str, Any]] = []
-        self.mode = "projects"  # "projects" | "settings"
+        self.projects: list[dict[str, Any]] = []
         self.discovered = False
 
     def refresh_projects(self) -> None:
-        self.projects = _all_projects()
+        self.projects = _scan_projects()
         self.discovered = True
+        self.selected &= {p["name"] for p in self.projects}
 
-    def page_count(self) -> int:
-        return max(1, (len(self.projects) + PAGE_SIZE - 1) // PAGE_SIZE)
+    def modal_ranges(self) -> list[tuple]:
+        """[(1,15), (16,30), (31,45)] clamped to project count; only non-empty ones."""
+        total = len(self.projects)
+        ranges = []
+        for i in range(3):
+            lo, hi = i * MODAL_SPAN + 1, (i + 1) * MODAL_SPAN
+            if lo <= total:
+                ranges.append((lo, min(hi, total)))
+        return ranges or [(1, 1)]
 
-    def page_projects(self) -> List[Dict[str, Any]]:
-        start = self.page * PAGE_SIZE
-        return self.projects[start:start + PAGE_SIZE]
+    def name_of(self, num: int) -> Optional[str]:
+        if 1 <= num <= len(self.projects):
+            return self.projects[num - 1]["name"]
+        return None
 
-    def status_fields(self) -> List[tuple]:
+    def status_fields(self) -> list[tuple]:
         settings = _load_settings()
-        push = "on" if settings.get("push", True) else "off"
         return [
             ("Selected", f"{len(self.selected)} project(s)"),
-            ("Push", f"{'✅ on' if settings.get('push', True) else '⚠ off'} ({push})"),
+            ("Push", "on ✅" if settings.get("push", True) else "OFF ⚠️"),
             ("Max tasks each", str(settings.get("max_tasks_per_project", 999))),
             ("Model", (settings.get("worker_default") or "default").split(":")[-1]),
-            ("Thread output", "off" if settings.get("thread_style", "raw") == "raw" else "on"),
+            ("Fallbacks", ", ".join(settings.get("worker_fallbacks") or []) or "none"),
         ]
 
-    def build_embed(self) -> "discord.Embed":
-        settings = _load_settings()
-        if self.mode == "settings":
-            return self._settings_embed(settings)
-        return self._projects_embed(settings)
-
-    def _projects_embed(self, settings: Dict[str, Any]) -> "discord.Embed":
-        lines: List[str] = []
-        for proj in self.page_projects():
+    def build_embed(self) -> discord.Embed:
+        lines: list[str] = []
+        for i, proj in enumerate(self.projects, start=1):
             name = _mask(proj["name"], self.reveal)
             n = proj.get("open_tasks", 0)
-            warn = "" if proj.get("is_git") else " · no git"
-            tick = "✅ " if proj["name"] in self.selected else ""
-            lines.append(f"{tick}**{name}** — {n} open{warn}")
+            bits = [f"`{i:>2}` {'✅' if proj['name'] in self.selected else '☐'} **{name}** — {n} open"]
+            bits.append(_age_label(proj.get("last_commit_days")))
+            if proj.get("dirty"):
+                bits.append("⚠️ uncommitted")
+            if not proj.get("is_git"):
+                bits.append("no git")
+            lines.append(" · ".join(bits))
         if not lines:
-            lines = ["(no projects on this page)"]
-        total = len(self.projects)
+            lines = ["(no projects found)"]
         embed = discord.Embed(
-            title="/sesh — pick projects to work on",
+            title="🌙 /sesh — ALL projects",
             description="\n".join(lines)[:4000],
             colour=0x5865F2,
         )
         for label, value in self.status_fields():
-            embed.add_field(name=label, value=value, inline=True)
-        embed.set_footer(text=f"Page {self.page + 1}/{self.page_count()} · "
-                              f"{total} project(s) total · "
-                              "Tick projects on any page, then Start run")
-        return embed
-
-    def _settings_embed(self, settings: Dict[str, Any]) -> "discord.Embed":
-        text = (
-            f"**push:** {settings.get('push', True)}\n"
-            f"**auto_commit_dirty:** {settings.get('auto_commit_dirty', True)}\n"
-            f"**use_branches:** {settings.get('use_branches', False)}\n"
-            f"**time cap:** {settings.get('run_time_cap_min', 360)} min\n"
-            f"**cost cap:** ${settings.get('run_cost_cap_usd', 3)}\n"
-            f"**max tasks per project:** {settings.get('max_tasks_per_project', 999)}\n"
-            f"**max parallel workers:** {settings.get('max_parallel_workers', 2)}\n"
-            f"**worker model:** `{settings.get('worker_default', '(unset)')}`\n"
-            f"**settings file:** `{SETTINGS_PATH}`"
-        )
-        embed = discord.Embed(title="/sesh — settings", description=text, colour=0x57F287)
-        embed.set_footer(text="Use the dropdowns below to change a setting · changes save to settings.json")
+            embed.add_field(name=label, value=value or "—", inline=True)
+        embed.set_footer(text=f"{len(self.projects)} projects · tick via the Projects modals "
+                              "· Settings/Model/Fallbacks open modals · runs always commit+push")
         return embed
 
     def chosen_arg(self) -> str:
@@ -215,236 +265,169 @@ class SeshPanel:
 
 
 # ---------------------------------------------------------------------------
-# settings view: dropdown selects instead of text inputs
+# modals
 # ---------------------------------------------------------------------------
 
-class SettingsView(discord.ui.View):
+class ProjectModal(discord.ui.Modal):
+    """Tick/untick projects by number. Covers MODAL_SPAN projects per modal."""
+
+    tick = discord.ui.TextInput(label="Tick numbers", placeholder="e.g. 2, 5, 9-12",
+                                required=False, max_length=200)
+    untick = discord.ui.TextInput(label="Untick numbers", placeholder="e.g. 3, 7",
+                                  required=False, max_length=200)
+
+    def __init__(self, panel: SeshPanel, lo: int, hi: int) -> None:
+        super().__init__(title=f"Projects {lo}-{hi}")
+        self.panel = panel
+        self.lo, self.hi = lo, hi
+        self.tick.label = f"Tick {lo}-{hi}"
+        self.untick.label = f"Untick {lo}-{hi}"
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        panel = self.panel
+        for num in _parse_nums(self.tick.value):
+            name = panel.name_of(num)
+            if name:
+                panel.selected.add(name)
+        for num in _parse_nums(self.untick.value):
+            name = panel.name_of(num)
+            if name:
+                panel.selected.discard(name)
+        await interaction.response.edit_message(embed=panel.build_embed(),
+                                                view=_build_view(panel))
+
+
+class SettingsModal(discord.ui.Modal):
+    push = discord.ui.TextInput(label="Push on/off", placeholder="on", max_length=3, required=False)
+    time_cap = discord.ui.TextInput(label="Time cap (minutes)", max_length=5, required=False)
+    cost_cap = discord.ui.TextInput(label="Cost cap (USD)", max_length=6, required=False)
+    max_tasks = discord.ui.TextInput(label="Max tasks per project", max_length=4, required=False)
+    max_parallel = discord.ui.TextInput(label="Max parallel workers", max_length=2, required=False)
+
     def __init__(self, panel: SeshPanel) -> None:
-        super().__init__(timeout=None)
+        super().__init__(title="⚙️ sesh settings")
         self.panel = panel
-        self.settings = _load_settings()
-        self._build()
+        s = _load_settings()
+        self.push.default = "on" if s.get("push", True) else "off"
+        self.time_cap.default = str(s.get("run_time_cap_min", 360))
+        self.cost_cap.default = str(s.get("run_cost_cap_usd", 3))
+        self.max_tasks.default = str(s.get("max_tasks_per_project", 999))
+        self.max_parallel.default = str(s.get("max_parallel_workers", 2))
 
-    def _build(self) -> None:
-        self.clear_items()
-        self.add_item(ModelSelect(self.panel, self.settings))
-        self.add_item(PushSelect(self.panel, self.settings))
-        self.add_item(TimeCapSelect(self.panel, self.settings))
-        self.add_item(CostCapSelect(self.panel, self.settings))
-        self.add_item(MaxTasksSelect(self.panel, self.settings))
-        self.add_item(MaxParallelSelect(self.panel, self.settings))
-        self.add_item(BackButton(self.panel))
-
-    def refresh(self) -> None:
-        self.settings = _load_settings()
-        self._build()
-
-
-class _BaseSelect(discord.ui.Select):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any],
-                 placeholder: str, options: List[discord.SelectOption]) -> None:
-        super().__init__(placeholder=placeholder, min_values=1, max_values=1, options=options)
-        self.panel = panel
-        self.settings = settings
-
-    async def _save_and_refresh(self, interaction: "discord.Interaction") -> None:
-        _save_settings(self.settings)
-        self.panel.refresh()
-        self.refresh()
-        await interaction.response.edit_message(embed=self.panel.build_embed(), view=self)
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        s = _load_settings()
+        if self.push.value.strip().lower() in ("on", "off"):
+            s["push"] = self.push.value.strip().lower() == "on"
+        for field, key in ((self.time_cap, "run_time_cap_min"),
+                           (self.max_tasks, "max_tasks_per_project"),
+                           (self.max_parallel, "max_parallel_workers")):
+            if field.value.strip().isdigit():
+                s[key] = int(field.value.strip())
+        if self.cost_cap.value.strip():
+            try:
+                s["run_cost_cap_usd"] = float(self.cost_cap.value.strip().lstrip("$"))
+            except ValueError:
+                pass
+        _save_settings(s)
+        await interaction.response.edit_message(embed=self.panel.build_embed(),
+                                                view=_build_view(self.panel))
 
 
-class ModelSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        presets = list((settings.get("model_presets") or {}).keys())
-        current = settings.get("worker_default", "")
-        options: List[discord.SelectOption] = []
-        for key in presets:
-            val = settings["model_presets"][key]
-            options.append(discord.SelectOption(
-                label=key, value=val, default=(val == current),
-                description=f"uses {val.split(':')[-1]}"))
-        options.append(discord.SelectOption(
-            label="Custom (keep current)", value="__custom__",
-            default=(current not in [o.value for o in options if o.value != "__custom__"])))
-        super().__init__(panel, settings, "Worker model", options)
+class ModelModal(discord.ui.Modal):
+    model = discord.ui.TextInput(label="Worker model (exact spec)",
+                                 placeholder="hermes:openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+                                 max_length=200)
 
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        val = self.values[0]
-        if val != "__custom__":
-            self.settings["worker_default"] = val
-        await self._save_and_refresh(interaction)
-
-
-class PushSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        cur = bool(settings.get("push", True))
-        options = [
-            discord.SelectOption(label="On", value="true", default=cur,
-                                 description="runs must commit + push"),
-            discord.SelectOption(label="Off", value="false", default=not cur),
-        ]
-        super().__init__(panel, settings, "Push on/off", options)
-
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.settings["push"] = (self.values[0] == "true")
-        await self._save_and_refresh(interaction)
-
-
-class TimeCapSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        cur = settings.get("run_time_cap_min", 360)
-        options = [
-            discord.SelectOption(label="60 min", value="60", default=cur == 60),
-            discord.SelectOption(label="120 min", value="120", default=cur == 120),
-            discord.SelectOption(label="180 min", value="180", default=cur == 180),
-            discord.SelectOption(label="360 min", value="360", default=cur == 360),
-            discord.SelectOption(label="720 min", value="720", default=cur == 720),
-        ]
-        super().__init__(panel, settings, "Time cap (minutes)", options)
-
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.settings["run_time_cap_min"] = int(self.values[0])
-        await self._save_and_refresh(interaction)
-
-
-class CostCapSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        cur = settings.get("run_cost_cap_usd", 3)
-        options = [
-            discord.SelectOption(label="$1", value="1", default=cur == 1),
-            discord.SelectOption(label="$3", value="3", default=cur == 3),
-            discord.SelectOption(label="$5", value="5", default=cur == 5),
-            discord.SelectOption(label="$10", value="10", default=cur == 10),
-            discord.SelectOption(label="$20", value="20", default=cur == 20),
-        ]
-        super().__init__(panel, settings, "Cost cap (USD)", options)
-
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.settings["run_cost_cap_usd"] = float(self.values[0])
-        await self._save_and_refresh(interaction)
-
-
-class MaxTasksSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        cur = settings.get("max_tasks_per_project", 999)
-        options = [
-            discord.SelectOption(label="1", value="1", default=cur == 1),
-            discord.SelectOption(label="5", value="5", default=cur == 5),
-            discord.SelectOption(label="10", value="10", default=cur == 10),
-            discord.SelectOption(label="25", value="25", default=cur == 25),
-            discord.SelectOption(label="Unlimited (999)", value="999", default=cur >= 999),
-        ]
-        super().__init__(panel, settings, "Max tasks per project", options)
-
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.settings["max_tasks_per_project"] = int(self.values[0])
-        await self._save_and_refresh(interaction)
-
-
-class MaxParallelSelect(_BaseSelect):
-    def __init__(self, panel: SeshPanel, settings: Dict[str, Any]) -> None:
-        cur = settings.get("max_parallel_workers", 2)
-        options = [
-            discord.SelectOption(label="1", value="1", default=cur == 1),
-            discord.SelectOption(label="2", value="2", default=cur == 2),
-            discord.SelectOption(label="4", value="4", default=cur == 4),
-            discord.SelectOption(label="8", value="8", default=cur == 8),
-        ]
-        super().__init__(panel, settings, "Max parallel workers", options)
-
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.settings["max_parallel_workers"] = int(self.values[0])
-        await self._save_and_refresh(interaction)
-
-
-class BackButton(discord.ui.Button):
     def __init__(self, panel: SeshPanel) -> None:
-        super().__init__(label="◀ Back to projects", style=discord.ButtonStyle.secondary)
+        super().__init__(title="🤖 worker model")
         self.panel = panel
+        self.model.default = _load_settings().get("worker_default", "")
 
-    async def callback(self, interaction: "discord.Interaction") -> None:
-        self.panel.mode = "projects"
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        val = self.model.value.strip()
+        s = _load_settings()
+        if val:
+            s["worker_default"] = val
+        _save_settings(s)
+        await interaction.response.edit_message(embed=self.panel.build_embed(),
+                                                view=_build_view(self.panel))
+
+
+class FallbacksModal(discord.ui.Modal):
+    fallbacks = discord.ui.TextInput(label="Fallback models (comma separated)",
+                                     placeholder="hermes:nous:reflection/beam-1.0-501b-a23b:free, ...",
+                                     max_length=600, style=discord.TextStyle.paragraph)
+
+    def __init__(self, panel: SeshPanel) -> None:
+        super().__init__(title="🔁 fallback models")
+        self.panel = panel
+        self.fallbacks.default = ", ".join(_load_settings().get("worker_fallbacks") or [])
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        items = [x.strip() for x in self.fallbacks.value.replace(";", ",").split(",") if x.strip()]
+        s = _load_settings()
+        s["worker_fallbacks"] = items
+        _save_settings(s)
         await interaction.response.edit_message(embed=self.panel.build_embed(),
                                                 view=_build_view(self.panel))
 
 
 # ---------------------------------------------------------------------------
-# main view builder
+# main view builder (always <= 5 rows)
 # ---------------------------------------------------------------------------
 
-def _build_view(panel: SeshPanel) -> "discord.ui.View":
+def _build_view(panel: SeshPanel) -> discord.ui.View:
     assert discord is not None
-
-    class ProjectSelect(discord.ui.Select):
-        def __init__(self, page: int) -> None:
-            page_projs = panel.page_projects()
-            options = [
-                discord.SelectOption(
-                    label=_mask(p["name"], panel.reveal)[:100],
-                    value=p["name"],
-                    description=f"{p.get('open_tasks', 0)} open tasks",
-                    default=p["name"] in panel.selected,
-                )
-                for p in page_projs
-            ] or [discord.SelectOption(label="No projects on this page", value="none")]
-            super().__init__(
-                placeholder=f"Tick projects on page {panel.page + 1}/{panel.page_count()}…",
-                min_values=0, max_values=len(options), options=options,
-            )
-
-        async def callback(self, interaction: "discord.Interaction") -> None:
-            panel.selected = (panel.selected - {p["name"] for p in panel.page_projects()}) | (
-                set(self.values) - {"none"}
-            )
-            await interaction.response.edit_message(embed=panel.build_embed(), view=_build_view(panel))
 
     class SeshView(discord.ui.View):
         def __init__(self) -> None:
             super().__init__(timeout=None)
-            self.add_item(ProjectSelect(panel.page))
+            for i, (lo, hi) in enumerate(panel.modal_ranges()):
+                btn = discord.ui.Button(label=f"Projects {lo}–{hi}",
+                                        style=discord.ButtonStyle.primary, row=0,
+                                        custom_id=f"projmodal{i}")
+                btn.callback = self._make_project_cb(lo, hi)
+                self.add_item(btn)
 
-        @discord.ui.button(label="◀ Prev", style=discord.ButtonStyle.secondary, row=2)
-        async def prev_page(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
-            if panel.page > 0:
-                panel.page -= 1
-            await interaction.response.edit_message(embed=panel.build_embed(), view=_build_view(panel))
+        def _make_project_cb(self, lo: int, hi: int):
+            async def cb(interaction: discord.Interaction) -> None:
+                await interaction.response.send_modal(ProjectModal(panel, lo, hi))
+            return cb
 
-        @discord.ui.button(label="Next ▶", style=discord.ButtonStyle.secondary, row=2)
-        async def next_page(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
-            if panel.page < panel.page_count() - 1:
-                panel.page += 1
-            await interaction.response.edit_message(embed=panel.build_embed(), view=_build_view(panel))
+        @discord.ui.button(label="⚙️ Settings", style=discord.ButtonStyle.secondary, row=1)
+        async def settings_btn(self, interaction: discord.Interaction, _btn) -> None:
+            await interaction.response.send_modal(SettingsModal(panel))
 
-        @discord.ui.button(label="Refresh list", style=discord.ButtonStyle.secondary, row=2)
-        async def refresh(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
+        @discord.ui.button(label="🤖 Model", style=discord.ButtonStyle.secondary, row=1)
+        async def model_btn(self, interaction: discord.Interaction, _btn) -> None:
+            await interaction.response.send_modal(ModelModal(panel))
+
+        @discord.ui.button(label="🔁 Fallbacks", style=discord.ButtonStyle.secondary, row=1)
+        async def fallbacks_btn(self, interaction: discord.Interaction, _btn) -> None:
+            await interaction.response.send_modal(FallbacksModal(panel))
+
+        @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, row=2)
+        async def refresh(self, interaction: discord.Interaction, _btn) -> None:
             await interaction.response.defer()
             await asyncio.get_event_loop().run_in_executor(None, panel.refresh_projects)
-            panel.selected &= {p["name"] for p in panel.projects}
-            panel.page = 0
-            await interaction.edit_original_response(embed=panel.build_embed(), view=_build_view(panel))
+            await interaction.edit_original_response(embed=panel.build_embed(),
+                                                     view=_build_view(panel))
 
         @discord.ui.button(label="Clear", style=discord.ButtonStyle.secondary, row=2)
-        async def clear(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
+        async def clear(self, interaction: discord.Interaction, _btn) -> None:
             panel.selected.clear()
             await interaction.response.edit_message(embed=panel.build_embed(), view=self)
 
         @discord.ui.button(label="Reveal names", style=discord.ButtonStyle.secondary, row=2)
-        async def reveal(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
+        async def reveal(self, interaction: discord.Interaction, _btn) -> None:
             panel.reveal = not panel.reveal
             await interaction.response.edit_message(embed=panel.build_embed(), view=self)
 
-        @discord.ui.button(label="Settings", style=discord.ButtonStyle.secondary, row=3)
-        async def settings_btn(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
-            panel.mode = "settings"
-            await interaction.response.edit_message(embed=panel.build_embed(),
-                                                    view=SettingsView(panel))
-
-        @discord.ui.button(label="Start run", style=discord.ButtonStyle.success, row=3)
-        async def start(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
+        @discord.ui.button(label="Start run", style=discord.ButtonStyle.success, row=2)
+        async def start(self, interaction: discord.Interaction, _btn) -> None:
             if not panel.selected:
                 await interaction.response.send_message(
-                    "Tick at least one project first (dropdown above).", ephemeral=True)
+                    "Tick at least one project first (Projects modals).", ephemeral=True)
                 return
             settings = _load_settings()
             if not settings.get("push", True):
@@ -459,8 +442,8 @@ def _build_view(panel: SeshPanel) -> "discord.ui.View":
                    "--timeout-min", str(min(settings.get("run_time_cap_min", 360), 360))]
             try:
                 os.makedirs(RUNS_DIR, exist_ok=True)
-                with open(log_path, "a", encoding="utf-8") as logf:
-                    subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                with open(log_path, "a", encoding="utf-8") as logf:  # noqa: ASYNC230
+                    subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,  # noqa: ASYNC220
                                      stdin=subprocess.DEVNULL)
             except Exception as exc:
                 await interaction.response.send_message(f"❌ Failed to start runner: {exc}",
@@ -474,8 +457,8 @@ def _build_view(panel: SeshPanel) -> "discord.ui.View":
             embed.set_footer(text="Workers commit + push per project; /nitesesh for status.")
             await interaction.response.edit_message(embed=embed, view=None)
 
-        @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=3)
-        async def cancel(self, interaction: "discord.Interaction", _btn: "discord.ui.Button") -> None:
+        @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger, row=2)
+        async def cancel(self, interaction: discord.Interaction, _btn) -> None:
             await interaction.response.edit_message(
                 embed=discord.Embed(title="/sesh — cancelled", colour=0xED4245), view=None)
 
@@ -494,7 +477,7 @@ def register(adapter: Any, tree: Any) -> None:
     if discord is None:
         raise RuntimeError("discord.py not available")
 
-    async def _sesh_handler(interaction: "discord.Interaction") -> None:
+    async def _sesh_handler(interaction: discord.Interaction) -> None:
         panel = SeshPanel()
         await interaction.response.defer(ephemeral=False, thinking=True)
         await asyncio.get_event_loop().run_in_executor(None, panel.refresh_projects)
@@ -511,7 +494,7 @@ def register(adapter: Any, tree: Any) -> None:
                  description="Pick projects and start sesh workers (interactive panel)")(
         _sesh_handler)
 
-    async def _nitesesh_handler(interaction: "discord.Interaction") -> None:
+    async def _nitesesh_handler(interaction: discord.Interaction) -> None:
         s = _load_settings()
         runs_dir = Path(RUNS_DIR)
         recent = []
@@ -525,10 +508,11 @@ def register(adapter: Any, tree: Any) -> None:
                 f"Projects saved: {len([p for p in s.get('projects', []) if not str(p).startswith('##')])}\n"
                 f"Push: {'on' if s.get('push') else 'off'} · "
                 f"caps: {s.get('run_time_cap_min')} min / ${s.get('run_cost_cap_usd')}\n"
-                f"Model: `{{s.get('worker_default', '(unset)')}}`\n"
+                f"Model: `{s.get('worker_default', '(unset)')}`\n"
+                f"Fallbacks: {', '.join(s.get('worker_fallbacks') or []) or 'none'}\n"
                 f"Max parallel: {s.get('max_parallel_workers', 2)} · "
                 f"Max tasks/project: {s.get('max_tasks_per_project', 999)}\n"
-                + (f"\nRecent run logs: {{', '.join(recent)}}" if recent else "")
+                + (f"\nRecent run logs: {', '.join(recent)}" if recent else "")
             ),
             colour=0xFEE75C,
         )

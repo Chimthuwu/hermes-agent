@@ -63,6 +63,10 @@ def _run_git(repo_dir: Path, *args: str) -> str | None:
         result = subprocess.run(
             ["git", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3, cwd=str(repo_dir),
             check=False,
+            # Never inherit the caller's stdin: a managed worker's stdin is the gateway's frame pipe, already being
+            # read by another thread, and a git child touching that same synchronous pipe handle on Windows hangs
+            # forever (it froze every turn on OpenCode Go / Nous, whose User-Agent header calls this).
+            stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -232,6 +236,7 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
             timeout=3,
             cwd=str(repo_dir),
             check=False,
+            stdin=subprocess.DEVNULL,  # see _run_git: never inherit a worker's frame pipe
         )
         dirty = dirty_result.returncode == 0 and bool((dirty_result.stdout or "").strip())
     except (OSError, subprocess.SubprocessError):

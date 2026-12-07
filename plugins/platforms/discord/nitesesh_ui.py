@@ -10,14 +10,10 @@ Panel behaviour (user spec 2026-11-24, rev 4 — model+fallbacks merged into one
     - nightly schedule = select on the message (manual / nightly 2-4 AM), wired
       straight to the `nitesesh` cron job — this replaces the old /nitesesh
       command AND the conversational /nitesesh skill entirely.
-    - Model button opens ONE modal (ModelModal) covering default model + 4
-      fallback slots together ("configure it all in one place") — Discord caps
-      a modal at 5 components, so fitting a default-model field alongside
-      fallback slots meant dropping from 5 fallback slots to 4. Fallbacks ignore
-      Hermes' own built-in fallback chain entirely; these are the only ones the
-      runner uses. Both pick from FALLBACK_MODEL_CHOICES (free + low-budget
-      paid models merged — sesh's usual "free-to-free fallback only" rule is
-      deliberately NOT enforced here, by request).
+    - Model button opens a private browser (sesh_models.py): default model + 4
+      fallback slots, every authorized provider and model, paged and searchable.
+      Fallbacks ignore Hermes' own fallback chain; these are the only ones the
+      runner uses.
     Other buttons: Start run, Refresh, Reveal names, Prep tasks.
   Prep sweeps every project's todo.md and counts open tasks (the discovery
   script undercounts, showing 0 for projects that have open work).
@@ -42,11 +38,15 @@ try:
 except ImportError:  # pragma: no cover - adapter only loads this with discord present
     discord = None
 
+from plugins.platforms.discord import sesh_models
+
 logger = logging.getLogger(__name__)
 
 SETTINGS_PATH = "Z:/HERMES/.hermes/nitesesh/settings.json"
 DISCOVER_SCRIPT = "Z:/HERMES/.hermes/scripts/discover-todo-projects.py"
 RUNNER_SCRIPT = "Z:/HERMES/.hermes/scripts/nitesesh-run.py"
+HEALTH_SCRIPT = "Z:/HERMES/.hermes/scripts/nitesesh_health.py"
+STOP_GRACE_S = 180   # stopping workers and pushing their saved work takes a while
 RUNS_DIR = "Z:/HERMES/.hermes/nitesesh/runs"
 TASKCOUNTS_PATH = "Z:/HERMES/.hermes/nitesesh/taskcounts.json"
 SELECT_SPAN = 25  # Discord hard cap on options per select
@@ -101,57 +101,6 @@ def _age_label(days_ago: int | None) -> str:
     if days_ago == 1:
         return "1d ago"
     return f"{days_ago}d ago"
-
-
-# ---------------------------------------------------------------------------
-# model choices — real free lists (OpenCode free fetched from the Zen API
-# 2026-11-24: price 0 across the board)
-# ---------------------------------------------------------------------------
-
-# Rebuilt 2026-11-25 from the live catalogs (OpenCode Go /zen/go/v1/models, Nvidia NIM /v1/models, Nous Portal's free
-# filter). The user's OpenCode plan is OpenCode GO (OPENCODE_GO_API_KEY), so OpenCode entries use the `opencode-go`
-# provider - a different catalog from `opencode-zen`. Every Go entry below answered HTTP 200 on this account; the two
-# that did not (deepseek-v4.1-flash, longcat-2.5) are hosted outside the EU/US and need the console's privacy region
-# switched to "Global", so they are left out. No OPENROUTER_API_KEY is set, so the OpenRouter entries (asked for by
-# name) fail until one is added. Go requests need an x-opencode-session header (added in the opencode provider plugin).
-MODEL_CHOICES: list[tuple[str, str, str]] = [
-    # (label, spec, provider group)
-    # --- OpenCode Go free ---
-    ("Hy4 Flash Free", "hermes:opencode-go:hy4-flash-free", "OpenCode Go"),
-    ("Beam Free", "hermes:opencode-go:beam-free", "OpenCode Go"),
-    ("Iceman Contributor Free", "hermes:opencode-go:iceman-contributor-free", "OpenCode Go"),
-    ("HungerG Free", "hermes:opencode-go:hungerg-free", "OpenCode Go"),
-    # --- Nvidia NIM (direct, NVIDIA_API_KEY) ---
-    ("Nemotron 3 Ultra 550B", "hermes:nvidia:nvidia/nemotron-3-ultra-550b-a55b", "Nvidia NIM"),
-    ("Nemotron 3.5 Lightning 30B", "hermes:nvidia:nvidia/nemotron-3.5-lightning-30b-a3b", "Nvidia NIM"),
-    ("Nemotron 3.5 Super VL 120B", "hermes:nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b", "Nvidia NIM"),
-    ("Nemotron 3 Nano Omni 30B", "hermes:nvidia:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "Nvidia NIM"),
-    ("Mistral Large 4 (1T)", "hermes:nvidia:mistralai/mistral-large-4-1t-a52b", "Nvidia NIM"),
-    ("Gemma 4 31B", "hermes:nvidia:google/gemma-4-31b-it", "Nvidia NIM"),
-    # --- Nous Portal free (its own FREE filter lists exactly these 4) ---
-    ("Solar Mini 4 (Nous, free)", "hermes:nous:upstage/solar-mini4:free", "Nous"),
-    ("Hy4 Flash (Nous, free)", "hermes:nous:tencent/hy4-flash:free", "Nous"),
-    ("Longcat 2.5 (Nous, free)", "hermes:nous:meituan/longcat-2.5:free", "Nous"),
-    ("Step 3.7 Flash (Nous, free)", "hermes:nous:stepfun/step-3.7-flash:free", "Nous"),
-]
-
-# Low-budget (real money, small amounts). Per 1M tokens, prompt/completion, from each provider's own catalog.
-LOW_BUDGET_CHOICES: list[tuple[str, str, str]] = [
-    ("MiMo V2.6 Flash ($0.14/$0.28, Go)", "hermes:opencode-go:mimo-v2.6-flash", "OpenCode Go"),
-    ("Claude Haiku 5.5 ($0.10/$0.50, Go)", "hermes:opencode-go:claude-haiku-5-5", "OpenCode Go"),
-    ("GPT-6 Luna ($0.10/$0.50, Go)", "hermes:opencode-go:gpt-6-luna", "OpenCode Go"),
-    ("GLM 5.3 Flash ($0.15/$0.50, Go)", "hermes:opencode-go:glm-5.3-flash", "OpenCode Go"),
-    ("Qwen3.8 Flash ($0.15/$0.47, Go)", "hermes:opencode-go:qwen3.8-flash", "OpenCode Go"),
-    ("DeepSeek V4.1 Flash 1017 ($0.03/$0.12, Nous)", "hermes:nous:deepseek/deepseek-v4.1-flash-1017", "Nous"),
-    ("Hy4 Flash ($0.04/$0.14, Nous)", "hermes:nous:tencent/hy4-flash", "Nous"),
-    ("DeepSeek Flash ($0.14/$0.42, OpenRouter)", "hermes:openrouter:deepseek/deepseek-v4.1-flash", "OpenRouter"),
-    ("GLM 5.3 Flash ($0.12/$0.38, OpenRouter)", "hermes:openrouter:z-ai/glm-5.3-flash", "OpenRouter"),
-    ("GLM 5.3 ($0.07/$1.40, OpenRouter)", "hermes:openrouter:z-ai/glm-5.3", "OpenRouter"),
-]
-
-# Every slot (default model + 4 fallbacks) draws from this one list. Discord caps a select at 25 options and the
-# fallback slots add a "none" entry, so this is capped at 24.
-FALLBACK_MODEL_CHOICES = (MODEL_CHOICES + LOW_BUDGET_CHOICES)[:24]
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +290,10 @@ _STATE_TEXT = {
 def _describe_state(state: str | None, detail: str | None) -> tuple[str, str]:
     emoji, base = _STATE_TEXT.get(state or "", ("❓", state or "unknown"))
     if state in ("ok", "error"):
-        return emoji, base
+        check = (detail or "").partition(" · ")[2]   # what the reviewer found, appended by the runner
+        if "VERIFIED" not in check:
+            return emoji, base
+        return ("⚠️" if check.startswith("NOT") else emoji), f"{base} · {check[:140]}"
     return emoji, (detail or base)
 
 
@@ -394,14 +346,34 @@ def _panel_text(projects: list[str], final: dict[str, tuple[str, str]], running:
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> bool:
-    """taskkill the orchestrator and every worker under it. True when the run is no longer going."""
+    """taskkill the orchestrator and every worker under it, then interrupt their gateway turns.
+    True when the run is no longer going. The runner is first asked to wind down itself, which saves
+    uncommitted work and writes the report; killing it is the fallback."""
+    if proc.poll() is None:
+        try:
+            Path(HEALTH_SCRIPT).parents[1].joinpath("nitesesh", ".stop").write_text("stop", encoding="utf-8")
+            proc.wait(timeout=STOP_GRACE_S)
+            return True
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("nitesesh_ui: the run did not stop by itself, killing it: %s", exc)
     try:
         r = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                            check=False, capture_output=True, creationflags=CREATE_NO_WINDOW)
     except Exception as exc:
         logger.warning("nitesesh_ui: failed to run taskkill for pid %s: %s", proc.pid, exc)
         return proc.poll() is not None
-    return r.returncode == 0 or proc.poll() is not None
+    if r.returncode != 0 and proc.poll() is None:
+        return False
+    try:   # killing a `hermes chat` client only detaches it: the turn has to be stopped at the gateway
+        stop = subprocess.run([sys.executable, HEALTH_SCRIPT, "stop-all"], check=False, capture_output=True,
+                              text=True, timeout=150, creationflags=CREATE_NO_WINDOW)
+    except Exception as exc:
+        logger.warning("nitesesh_ui: failed to stop worker sessions: %s", exc)
+        return False
+    if stop.stdout.strip() != "stopped":
+        logger.warning("nitesesh_ui: worker sessions not stopped: %s", stop.stdout.strip() or stop.stderr.strip())
+        return False
+    return True
 
 
 def _stop_view(proc: subprocess.Popen) -> "discord.ui.View":  # noqa: UP037 — discord unresolved for type checkers
@@ -409,13 +381,14 @@ def _stop_view(proc: subprocess.Popen) -> "discord.ui.View":  # noqa: UP037 — 
     btn = discord.ui.Button(label="Stop all", style=discord.ButtonStyle.danger, custom_id="sesh-stop-all")
 
     async def _stop_cb(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)   # stopping takes longer than 3 s
         ok = await asyncio.get_event_loop().run_in_executor(None, _kill_process_tree, proc)
         if ok:
-            msg = ("⏹ Stopped. Anything a worker had already committed and pushed is kept; "
-                   "work it hadn't committed yet is lost.")
+            msg = ("⏹ Stopped. Committed work is kept, and the run saves what was uncommitted and posts its report. "
+                   "Check the report if anything looks missing.")
         else:
             msg = "❌ Could not stop the run — it may still be going. Check the running processes."
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.followup.send(msg, ephemeral=True)
 
     btn.callback = _stop_cb
     view.add_item(btn)
@@ -604,8 +577,8 @@ class SeshPanel:
 
     def header_text(self) -> str:
         s = _load_settings()
-        model = (s.get("worker_default") or "default").split(":")[-1]
-        fbs = ", ".join((s.get("worker_fallbacks") or [])[:4]) or "none"
+        model = sesh_models.short_name(s.get("worker_default") or "")
+        fbs = ", ".join(sesh_models.short_name(f)[:45] for f in (s.get("worker_fallbacks") or [])[:4]) or "none"
         sched = s.get("schedule", "manual")
         sched_label = "manual (off)" if sched == "manual" else f"nightly `{sched}`"
         return (f"## 🌙 /sesh — pick up work\n"
@@ -671,69 +644,6 @@ class SeshPanel:
 # ---------------------------------------------------------------------------
 # Components V2 panel (selects on the message, buttons only for actions)
 # ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Model / fallback pickers — Modals, not on-message selects (user spec
-# 2026-11-24, rev 4). Two reasons: on-message selects for a 16-entry model
-# list ate heavily into Discord's 4000-char Components V2 text budget (the
-# same budget project_list_text() needs — see #sesh-4000), and a modal is a
-# clearer "settings" affordance than a dropdown sitting permanently on the
-# panel. discord.py 2.7's discord.ui.Label wraps a Select so it can live
-# inside a Modal (confirmed present in this install). This list is sesh's
-# own curated set — intentionally independent of whatever model config.yaml's
-# model.default / model.fallbacks hold for normal Hermes chat, since sesh
-# workers need free/cheap models for unattended overnight runs regardless of
-# what the user is chatting with day to day.
-# ---------------------------------------------------------------------------
-
-def _model_option(label: str, spec: str, group: str, current: str) -> discord.SelectOption:
-    return discord.SelectOption(label=label[:100], value=spec, description=group[:100],
-                                default=(spec == current))
-
-
-def _model_select_label(text: str, current: str, *, allow_none: bool = False,
-                        choices: list[tuple[str, str, str]] | None = None) -> discord.ui.Label:
-    options = []
-    if allow_none:
-        options.append(discord.SelectOption(label="— none —", value="__none__",
-                                            default=(not current)))
-    options += [_model_option(label, spec, group, current) for label, spec, group in (choices or MODEL_CHOICES)]
-    sel = discord.ui.Select(min_values=1, max_values=1, options=options)
-    return discord.ui.Label(text=text, component=sel)
-
-
-class ModelModal(discord.ui.Modal):
-    """Model + fallbacks, one place (user call 2026-11-24: "configure it all in one place").
-    Discord hard-caps a modal at 5 top-level components, so this is Default model + 4 fallback
-    slots (was a separate FallbacksModal with 5 slots) — merging cost one fallback slot; there was
-    no way to keep 5 independent fallback selects AND a default-model select in a single modal.
-    All 5 fields share FALLBACK_MODEL_CHOICES (free + low-budget merged — "scrap that rule" re: the
-    earlier free-only-fallback restriction, same session)."""
-
-    def __init__(self, panel: SeshPanel) -> None:
-        super().__init__(title="🤖 model + fallbacks (/sesh)")
-        self.panel = panel
-        settings = _load_settings()
-        self.model_label = _model_select_label("Default model", settings.get("worker_default", ""),
-                                               choices=FALLBACK_MODEL_CHOICES)
-        self.add_item(self.model_label)
-        current_fb = list(settings.get("worker_fallbacks") or [])[:4]
-        self.fallback_slots: list[discord.ui.Label] = []
-        for i in range(4):
-            cur = current_fb[i] if i < len(current_fb) else ""
-            slot = _model_select_label(f"Fallback {i + 1}", cur, allow_none=True,
-                                       choices=FALLBACK_MODEL_CHOICES)
-            self.fallback_slots.append(slot)
-            self.add_item(slot)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        s = _load_settings()
-        s["worker_default"] = self.model_label.component.values[0]
-        picked = [slot.component.values[0] for slot in self.fallback_slots]
-        s["worker_fallbacks"] = [v for v in picked if v != "__none__"][:4]
-        _save_settings(s)
-        await interaction.response.edit_message(view=_build_panel_view(self.panel))
-
 
 def _proj_option(idx: int, proj: dict[str, Any], panel: SeshPanel) -> discord.SelectOption:
     name = _mask(proj["name"], panel.reveal)
@@ -812,7 +722,7 @@ def _build_panel_view(panel: SeshPanel) -> discord.ui.LayoutView:
             model_row = discord.ui.ActionRow()
             fb_count = len(settings.get("worker_fallbacks") or [])
             model_btn = discord.ui.Button(
-                label=f"Model: {(settings.get('worker_default') or 'unset').split(':')[-1][:30]} "
+                label=f"Model: {sesh_models.short_name(settings.get('worker_default') or '')[:45]} "
                       f"· Fallbacks ({fb_count}/4)",
                 style=discord.ButtonStyle.secondary, custom_id="sesh-model-modal")
             model_btn.callback = self._model_modal_cb
@@ -837,7 +747,12 @@ def _build_panel_view(panel: SeshPanel) -> discord.ui.LayoutView:
             return cb
 
         async def _model_modal_cb(self, interaction: discord.Interaction) -> None:
-            await interaction.response.send_modal(ModelModal(panel))
+            message = interaction.message
+
+            async def redraw_panel() -> None:
+                await message.edit(view=_build_panel_view(panel))
+
+            await sesh_models.open_browser(interaction, _load_settings, _save_settings, redraw_panel)
 
         async def _schedule_cb(self, interaction: discord.Interaction) -> None:
             value = interaction.data["values"][0]  # type: ignore[index]

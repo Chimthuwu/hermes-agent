@@ -1009,6 +1009,9 @@ class GatewayTurnProgressMixin:
                 self._publish_execution("status.update", {"kind": _viewer_status_kind(event_type, prepared),
                                                           "text": prepared})
                 return
+            from gateway.fallback_footer import hold_for_footer
+            if hold_for_footer(ctx.source, ctx.user_config, message):
+                return
             fut = self._schedule(
                 _send_or_update_status_coro(ctx._status_adapter, ctx._status_chat_id, event_type, prepared, ctx._status_thread_metadata),
                 f"status_callback ({event_type}) scheduling error",

@@ -8,12 +8,22 @@ import {
   useStdout,
   useTerminalTitle
 } from '@hermes/ink'
+import { sharedControlParams } from '@hermes/shared/gateway-canonical'
 import type { SessionControlSnapshot } from '@hermes/shared/gateway-events'
+import type {
+  AnyGatewayEvent,
+  ClarifyLockResponse,
+  ConfigSetResponse,
+  SessionActiveListResponse,
+  SessionCloseResponse,
+  SharedControlRespondResponse,
+  SubagentListResponse,
+  TerminalResizeResponse
+} from '@hermes/shared/gateway-types'
 import { JSON_RPC_METHOD_NOT_FOUND, type ServerRequest } from '@hermes/shared/json-rpc-channel'
 import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { sharedControlParams } from '../canonicalGateway.js'
 import { DASHBOARD_TUI_MODE, NATIVE_MODE, STARTUP_RESUME_ID } from '../config/env.js'
 import { WHEEL_SCROLL_STEP } from '../config/limits.js'
 import { RESIZE_COALESCE_MS } from '../config/timing.js'
@@ -22,16 +32,6 @@ import { SECTION_NAMES, sectionMode } from '../domain/details.js'
 import { hasPasteChip } from '../domain/pasteExpand.js'
 import { composeTabTitle, fmtProjectCwdBranch, shortCwd } from '../domain/paths.js'
 import { type GatewayClient } from '../gatewayClient.js'
-import type { SubagentListResponse } from '../gatewayTypes.js'
-import type {
-  AnyGatewayEvent,
-  ClarifyLockResponse,
-  ConfigSetResponse,
-  SessionActiveListResponse,
-  SessionCloseResponse,
-  SharedControlRespondResponse,
-  TerminalResizeResponse
-} from '../gatewayTypes.js'
 import { useGitBranch } from '../hooks/useGitBranch.js'
 import { pruneVirtualHeightCache, useVirtualHistory } from '../hooks/useVirtualHistory.js'
 import { t } from '../i18n/runtime.js'
@@ -39,6 +39,7 @@ import { useT } from '../i18n/useT.js'
 import { composerPromptWidth } from '../lib/inputMetrics.js'
 import { appendTranscriptMessage, capTranscriptHistory } from '../lib/messages.js'
 import { DEFAULT_VOICE_RECORD_KEY, isMac, type ParsedVoiceRecordKey } from '../lib/platform.js'
+import { markProgramResumeUserQuit } from '../lib/programResume.js'
 import { createResizeCoalescer } from '../lib/resizeCoalescer.js'
 import { asRpcResult, rpcErrorMessage } from '../lib/rpc.js'
 import { terminalParityHints } from '../lib/terminalParity.js'
@@ -86,6 +87,7 @@ import {
 } from './userMessages.js'
 import { useSessionLifecycle } from './useSessionLifecycle.js'
 import { useSubmission } from './useSubmission.js'
+import { $voiceOutput, setVoiceEnabled, setVoiceTts } from './voiceReadAloud.js'
 
 const BRACKET_PASTE_ON = '\x1b[?2004h'
 const BRACKET_PASTE_OFF = '\x1b[?2004l'
@@ -117,7 +119,10 @@ function useDie(gw: GatewayClient, exit: () => void) {
     [exit, exitClose, gw]
   )
 
-  const die = useCallback(() => dieWithCode(0, 'app.die'), [dieWithCode])
+  const die = useCallback(() => {
+    markProgramResumeUserQuit()
+    dieWithCode(0, 'app.die')
+  }, [dieWithCode])
 
   return { die, dieWithCode, exitClose }
 }
@@ -224,9 +229,7 @@ export async function startPromptLiveSession({
             danger: true,
             detail: refusal.confirm_message || t('slashCmd.session.model.expensiveDetail'),
             onConfirm: () =>
-              void applyModel(refusal.confirm).catch((error: unknown) =>
-                sys(`error: ${error instanceof Error ? error.message : String(error)}`)
-              ),
+              void applyModel(refusal.confirm).catch((error: unknown) => sys(`error: ${rpcErrorMessage(error)}`)),
             title: t('slashCmd.session.model.confirmTitle', refusal.target_model ?? requestedModel)
           }
         })
@@ -336,8 +339,7 @@ export function useMainApp(gw: GatewayClient) {
 
   const [lastUserMsg, setLastUserMsg] = useState('')
   const [stickyPrompt, setStickyPrompt] = useState('')
-  const [voiceEnabled, setVoiceEnabled] = useState(false)
-  const [voiceTts, setVoiceTts] = useState(false)
+  const { enabled: voiceEnabled, tts: voiceTts } = useStore($voiceOutput)
   const [voiceRecording, setVoiceRecording] = useState(false)
   const [voiceProcessing, setVoiceProcessing] = useState(false)
   const [voiceRecordKey, setVoiceRecordKey] = useState<ParsedVoiceRecordKey>(DEFAULT_VOICE_RECORD_KEY)
@@ -915,7 +917,7 @@ export function useMainApp(gw: GatewayClient) {
             patchTurnState({ turnTrail: turnController.turnTools })
             turnController.persistedToolLabels.add(label)
             appendMessage({ kind: 'trail', role: 'system', text: '', tools: [settled.trail] })
-            appendMessage({ role: 'user', text: settled.userText })
+            appendMessage({ role: 'user', text: settled.userText, userSource: 'clarify' })
             patchUiState({ status: 'running…' })
             patchOverlayState({ clarify: null })
           }
@@ -955,7 +957,7 @@ export function useMainApp(gw: GatewayClient) {
         patchTurnState({ turnTrail: turnController.turnTools })
         turnController.persistedToolLabels.add(label)
         appendMessage({ kind: 'trail', role: 'system', text: '', tools: [settled.trail] })
-        appendMessage({ role: 'user', text: settled.userText })
+        appendMessage({ role: 'user', text: settled.userText, userSource: 'clarify' })
         patchUiState({ status: 'running…' })
         patchOverlayState({ clarify: null })
       })
@@ -1007,10 +1009,12 @@ export function useMainApp(gw: GatewayClient) {
     actions: {
       appendMessage,
       cancelClarify,
+      countPrompts: () => historyItemsRef.current.filter(msg => msg.role === 'user' && !msg.kind).length,
       die,
       dispatchSubmission,
       guardBusySessionSwitch: session.guardBusySessionSwitch,
       newSession: session.newSession,
+      openBacktrack: () => slashRef.current('/rewind', undefined, false),
       sys
     },
     composer: { actions: composerActions, refs: composerRefs, state: composerState },
@@ -1064,7 +1068,6 @@ export function useMainApp(gw: GatewayClient) {
       session.resetSession,
       session.resumeById,
       setHistoryItems,
-      setVoiceEnabled,
       setVoiceProcessing,
       setVoiceRecording,
       stdout,
@@ -1190,10 +1193,15 @@ export function useMainApp(gw: GatewayClient) {
         composer: {
           attachClipboardImage: composerActions.attachClipboardImage,
           attachImagePath: composerActions.attachImagePath,
+          appendPaste: composerActions.appendPaste,
+          submitAfterPaste: composerActions.submitAfterPaste,
+          appendText: composerActions.appendText,
+          attachImagePaths: composerActions.attachImagePaths,
           enqueue: composerActions.enqueue,
           hasSelection,
           openEditor: composerActions.openEditor,
           queueRef: composerRefs.queueRef,
+          restoreDraft: composerActions.restoreDraft,
           selection,
           setInput: composerActions.setInput
         },
@@ -1393,8 +1401,7 @@ export function useMainApp(gw: GatewayClient) {
 
         return result
       } catch (e: unknown) {
-        const message = e instanceof Error ? e.message : String(e)
-        sys(`error: ${message}`)
+        sys(`error: ${rpcErrorMessage(e)}`)
         patchUiState({ status: 'ready' })
 
         throw e

@@ -393,24 +393,32 @@ class VoiceReceiver:
                 and time.monotonic() >= self._dave_passthrough_until
             ):
                 # E2EE is actively on (protocol > 0, no passthrough window),
-                # so an unmapped SSRC's payload is still ciphertext.  Opus
-                # will happily "decode" it (producing shredded audio and
-                # poisoning decoder state), so drop the frame until a
-                # SPEAKING event maps the SSRC — bounded loss beats corrupt
-                # audio.  A non-null session alone is NOT this predicate: the
-                # session object survives protocol downgrades to 0 and
+                # so an unmapped SSRC's payload is still ciphertext.  Before
+                # dropping it, try the allowlisted users' decryptors: SPEAKING
+                # (op 5) is the only live mapping source and some clients
+                # never emit it, so without this those speakers are never
+                # heard.  A non-null session alone is NOT proof of encryption:
+                # the session object survives protocol downgrades to 0 and
                 # passthrough transitions, where plaintext is legitimate and
                 # must fall through to opus below.
-                self._dave_unmapped_dropped += 1
-                if (
-                    self._packet_debug_count <= 10
-                    or self._dave_unmapped_dropped % 250 == 1
-                ):
-                    logger.debug(
-                        "Dropping DAVE frame for unmapped ssrc=%d (dropped=%d)",
-                        ssrc, self._dave_unmapped_dropped,
-                    )
-                return
+                recovered = self._recover_unmapped_speaker(ssrc, decrypted)
+                if recovered is not None:
+                    user_id, decrypted = recovered
+                else:
+                    # Still no attribution: opus "decoding" ciphertext
+                    # produces shredded audio that poisons decoder state, so
+                    # drop the frame until a SPEAKING event maps the SSRC —
+                    # bounded loss beats corrupt audio.
+                    self._dave_unmapped_dropped += 1
+                    if (
+                        self._packet_debug_count <= 10
+                        or self._dave_unmapped_dropped % 250 == 1
+                    ):
+                        logger.debug(
+                            "Dropping DAVE frame for unmapped ssrc=%d (dropped=%d)",
+                            ssrc, self._dave_unmapped_dropped,
+                        )
+                    return
 
         # --- Opus decode -> PCM ---
         try:
@@ -455,6 +463,48 @@ class VoiceReceiver:
             action = "using transport payload" if use_payload else "dropping frame"
             logger.warning("DAVE decrypt failed for ssrc=%d (n=%d); %s: %r", ssrc, n, action, error)
         return payload if use_payload else None
+
+    def _recover_unmapped_speaker(self, ssrc: int, payload: bytes) -> tuple[int, bytes] | None:
+        """Attribute an unmapped DAVE SSRC by trying each allowlisted user's decryptor.
+
+        SPEAKING (op 5) is the only live ``ssrc -> user`` mapping, but some clients never
+        emit it (observed in production: one user's client sent audio with zero op 5 events
+        across every session while other clients in the same call fired within seconds), so
+        with E2EE on their frames were all dropped as unmapped.  The MLS session holds a
+        decryptor per participant, so trying each allowlisted user id until one opens the
+        frame both identifies the speaker and yields plaintext; the mapping is cached via
+        :meth:`map_ssrc`, so later packets for that SSRC skip the trials.
+
+        Returns ``(user_id, payload)`` or ``None``.  DAVE protocol frames (0xFAFA magic
+        marker) are never voice and are refused whatever a trial might return; so are frames
+        no allowlisted user can open — there is no safe attribution for a stranger's audio.
+        """
+        candidates = []
+        for entry in self._allowed_user_ids:
+            try:
+                candidates.append(int(entry))
+            except (TypeError, ValueError):
+                continue  # username entries (or junk) carry no candidate id
+        if not candidates or not payload or payload[-2:] == self.DAVE_MAGIC_MARKER:
+            return None
+        dave_session = self._dave_session
+        if dave_session is None:
+            return None
+        try:
+            import davey
+        except ImportError:
+            return None
+        for uid in sorted(candidates):
+            try:
+                decrypted = dave_session.decrypt(uid, davey.MediaType.audio, payload)
+            except Exception:
+                continue
+            self.map_ssrc(ssrc, uid)
+            logger.info(
+                "Recovered unmapped ssrc=%d as user=%d via trial decrypt (no op 5)", ssrc, uid,
+            )
+            return uid, decrypted
+        return None
 
     # --- Silence detection ---
 

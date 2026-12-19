@@ -435,6 +435,113 @@ class TestDaveUnmappedDrop:
         assert receiver._dave_unmapped_dropped == 0
 
 
+class _ScriptedDave:
+    """Decrypts only for ``opener_uid``; records every user id attempted."""
+
+    def __init__(self, opener_uid):
+        self.opener_uid = opener_uid
+        self.attempts = []
+
+    def decrypt(self, user_id, media_type, payload):
+        self.attempts.append(user_id)
+        if user_id == self.opener_uid:
+            return b"\xfc\xff\xfe"
+        raise ValueError("Failed to decrypt: NoDecryptorForUser")
+
+
+def _make_allowed_receiver(conn, members, allowed):
+    vc = _make_vc(conn, members)
+    receiver = VoiceReceiver(vc, allowed_user_ids=set(allowed))
+    receiver.start()
+    return receiver
+
+
+@pytest.fixture
+def fake_davey(monkeypatch):
+    mod = types.ModuleType("davey")
+    mod.MediaType = SimpleNamespace(audio="audio")
+    monkeypatch.setitem(sys.modules, "davey", mod)
+    return mod
+
+
+class TestUnmappedTrialDecrypt:
+    """DAVE frames from an SSRC whose client never emits SPEAKING (op 5): instead of
+    dropping them all, the allowlisted users' decryptors identify the speaker."""
+
+    def test_trial_decrypt_recovers_unmapped_ssrc(self, fake_nacl, fake_davey):
+        dave = _ScriptedDave(opener_uid=3)
+        conn = _make_conn(dave_session=dave, dave_protocol_version=1)
+        # Two members -> the sole-member inference cannot map; only the trial can.
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_allowed_receiver(conn, members, allowed={"2", 3})
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            decoder_cls.return_value.decode.return_value = b"\x00" * 3840
+            receiver._on_packet(_rtp_packet(ssrc=555))
+
+        assert receiver._decode_ok == 1
+        assert receiver._dave_unmapped_dropped == 0
+        assert receiver._ssrc_to_user[555] == 3
+        # Candidates tried in sorted order: uid 2 fails, uid 3 opens the frame.
+        assert dave.attempts == [2, 3]
+
+    def test_trial_decrypt_caches_mapping_for_later_packets(self, fake_nacl, fake_davey):
+        dave = _ScriptedDave(opener_uid=3)
+        conn = _make_conn(dave_session=dave, dave_protocol_version=1)
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_allowed_receiver(conn, members, allowed={2, 3})
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            decoder_cls.return_value.decode.return_value = b"\x00" * 3840
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            assert dave.attempts == [2, 3]
+            # The cached mapping routes the next packet straight to uid 3.
+            receiver._on_packet(_rtp_packet(ssrc=555))
+        assert dave.attempts == [2, 3, 3]
+        assert receiver._decode_ok == 2
+
+    def test_trial_decrypt_refuses_dave_protocol_frames(self, fake_nacl, fake_davey):
+        dave = _ScriptedDave(opener_uid=2)
+        conn = _make_conn(dave_session=dave, dave_protocol_version=1)
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_allowed_receiver(conn, members, allowed={2})
+        fake_nacl.plaintext = b"\x01\x02\xfa\xfa"  # transport payload ends with the marker
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_not_called()
+        assert dave.attempts == []
+        assert receiver._dave_unmapped_dropped == 1
+
+    def test_trial_decrypt_all_candidates_fail_drops(self, fake_nacl, fake_davey):
+        class _AlwaysFail:
+            def decrypt(self, *args, **kwargs):
+                raise ValueError("Failed to decrypt: NoDecryptorForUser")
+
+        conn = _make_conn(dave_session=_AlwaysFail(), dave_protocol_version=1)
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_allowed_receiver(conn, members, allowed={2, 3})
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_not_called()
+        assert receiver._dave_unmapped_dropped == 1
+        assert 555 not in receiver._ssrc_to_user
+
+    def test_trial_decrypt_skipped_without_allowed_ids(self, fake_nacl, fake_davey):
+        """No allowlist -> no trusted candidate set -> the pre-trial drop behavior."""
+        dave = _ScriptedDave(opener_uid=2)
+        conn = _make_conn(dave_session=dave, dave_protocol_version=1)
+        members = [SimpleNamespace(id=2), SimpleNamespace(id=3)]
+        receiver = _make_receiver(conn, members=members)
+
+        with patch("discord.opus.Decoder") as decoder_cls:
+            receiver._on_packet(_rtp_packet(ssrc=555))
+            decoder_cls.assert_not_called()
+        assert dave.attempts == []
+        assert receiver._dave_unmapped_dropped == 1
+
+
 class TestTeardownHealthLine:
     def test_stop_logs_decode_health(self, caplog):
         import logging

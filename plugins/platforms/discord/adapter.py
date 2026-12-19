@@ -1003,6 +1003,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 allowed_mentions=_build_allowed_mentions(getattr(self.config, "extra", None)),
                 **proxy_kwargs_for_bot(proxy_url),
             )
+            # Persistent break-reminder buttons: clicks on the cron script's embeds
+            # (scripts/break_reminder.py, sent out-of-process) route here by custom_id.
+            from .adapter_break_reminder import install_break_reminder_view
+            install_break_reminder_view(self._client, self)
             # Fresh connection, fresh dispatch-side silence window: the previous client's last
             # DISPATCH stamp must not leak into this connection's liveness samples (#109521).
             # READY itself is a DISPATCH event, so a healthy connection stamps almost immediately.

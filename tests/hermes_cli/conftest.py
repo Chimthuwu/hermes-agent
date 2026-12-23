@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import pytest
 
 
@@ -227,3 +228,12 @@ def install_memory_provider():
             _DECLARING_MEMORY_PROVIDER.format(declared=[str(p) for p in declared]), encoding="utf-8")
         return plugin
     return install
+
+
+@pytest.fixture(autouse=True)
+def _unprotected_checkout(monkeypatch):
+    """This checkout refuses `hermes update` (customizations.json). The stock update tests drive the
+    real command against it, so they run as on an unprotected one; the guard has its own tests."""
+    module = sys.modules.get("hermes_cli.update_cmd")
+    if module is not None:
+        monkeypatch.setattr(module, "_CUSTOM_MANIFEST", "no-such-manifest.json")

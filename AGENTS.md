@@ -170,3 +170,9 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 | `providers/` | `providers/README.md` | `ProviderProfile` registry and ABC |
 
 PR workflow: `CONTRIBUTING.md` (maintainers: the `hermes-agent-dev` skill, not shipped here).
+
+## This checkout is customised: protected commands
+
+`customizations.json` lists commands and tests that must survive updates. Never run `hermes update`,
+`git checkout <tag>` or a hard reset here. Update with `Z:\HERMES\safe-update\Update-HermesSafe.ps1`
+(check only) and `-Apply`. Add every new custom command to the manifest with its tests.

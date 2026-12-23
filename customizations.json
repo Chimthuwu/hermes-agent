@@ -1,0 +1,79 @@
+{
+  "about": "Commands and files that must survive every update. Its presence also makes `hermes update` refuse to run; use Z:\\HERMES\\safe-update\\Update-HermesSafe.ps1. Add every new custom command here.",
+  "commands": [
+    {
+      "name": "sesh",
+      "kind": "SLASH",
+      "files": [
+        "plugins/platforms/discord/nitesesh_ui.py",
+        "plugins/platforms/discord/sesh_models.py",
+        "~/scripts/nitesesh-run.py"
+      ],
+      "behaviour": "Components V2 panel: project, model and fallback selects, settings, live status; covers nitesesh runs."
+    },
+    {
+      "name": "volley",
+      "kind": "PLUGINCMD",
+      "files": [
+        "~/plugins/volley-prompt/__init__.py",
+        "~/plugins/volley-prompt/engine.py"
+      ],
+      "behaviour": "Writer/Reviewer wizard with button cards."
+    },
+    {
+      "name": "volley",
+      "kind": "SLASH",
+      "files": [
+        "~/plugins/volley-prompt/__init__.py"
+      ],
+      "behaviour": "Discord entry for the plugin command."
+    },
+    {
+      "name": "voice",
+      "kind": "SLASH",
+      "files": [
+        "plugins/platforms/discord/adapter.py",
+        "plugins/platforms/discord/voice/receiver.py"
+      ],
+      "behaviour": "Interactive voice panel (VoicePanelView), auto-leave settings."
+    },
+    {
+      "name": "vc",
+      "kind": "SLASH",
+      "files": [
+        "plugins/platforms/discord/adapter.py"
+      ],
+      "behaviour": "Voice channel control."
+    },
+    {
+      "name": "model",
+      "kind": "SLASH",
+      "files": [
+        "plugins/platforms/discord/adapter.py"
+      ],
+      "behaviour": "Paginated model picker (ModelPickerView)."
+    },
+    {
+      "name": "start",
+      "kind": "SLASH",
+      "files": [
+        "gateway/slash_commands.py"
+      ],
+      "behaviour": "Toggle free-response for the channel."
+    }
+  ],
+  "tests": [
+    "tests/gateway/test_*discord*.py",
+    "tests/gateway/test_*slash*.py",
+    "tests/gateway/test_*voice*.py",
+    "tests/gateway/test_*model*.py",
+    "tests/gateway/test_*fallback*.py",
+    "tests/hermes_cli/test_*plugin_choice*.py",
+    "tests/hermes_cli/test_*commands*.py",
+    "tests/plugins/platforms/test_*discord*.py",
+    "tests/gateway/test_discord_voice_rekey.py",
+    "tests/gateway/test_start_slash_command.py",
+    "tests/agent/test_custom_runtime_fixes.py",
+    "tests/hermes_cli/test_custom_update_guard.py"
+  ]
+}

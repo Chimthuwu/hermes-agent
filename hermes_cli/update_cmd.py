@@ -1806,6 +1806,20 @@ def _update_run_channel(args) -> str:
         raise
 
 
+_CUSTOM_MANIFEST = "customizations.json"
+
+
+def _refuse_customized_checkout() -> None:
+    """A release update checks the tag out detached, leaving local commands behind on their branch.
+    A checkout that ships ``customizations.json`` is updated by the safe updater instead."""
+    if not (_m().PROJECT_ROOT / _CUSTOM_MANIFEST).is_file():
+        return
+    print("✗ This Hermes has custom commands that `hermes update` would remove. Nothing was changed.")
+    print(r"  Update with:  powershell -File Z:\HERMES\safe-update\Update-HermesSafe.ps1 -Apply")
+    _record_stop("customized_checkout", without_receipt="failed")
+    sys.exit(1)
+
+
 def _cmd_update_impl(args, gateway_mode: bool):
     """Apply the update; the command boundary owns errors, receipts and stdio."""
     # Marks this frame as the CURRENT updater for
@@ -1838,6 +1852,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
         print(f"  (removed {lock} left by a git that was killed)")
     _check.clear_git_debris(_m().PROJECT_ROOT)
 
+    _refuse_customized_checkout()
     opts = _resolve_update_options(args, gateway_mode)
     gw_input_fn, assume_yes = opts.gw_input_fn, opts.assume_yes
 

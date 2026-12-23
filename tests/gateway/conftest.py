@@ -229,6 +229,10 @@ def _ensure_discord_mock() -> None:
         def add_field(self, *, name=None, value=None, inline=False, **_):
             self.fields.append({"name": name, "value": value, "inline": inline})
             return self
+        def set_thumbnail(self, *, url=None, **_):
+            self.thumbnail = url
+            return self
+
         def set_footer(self, *, text=None, icon_url=None, **_):
             self.footer = {"text": text, "icon_url": icon_url}
             return self

@@ -262,6 +262,8 @@ class DiscordMediaMixin:
                         captions.append(alt_text)
                     if image_url.startswith("file://"):
                         local_path = _unquote(image_url[7:])
+                        if local_path[2:3] == ":" and local_path.startswith("/"):
+                            local_path = local_path[1:]  # file:///C:/x -> C:/x on Windows
                         if not os.path.exists(local_path):
                             logger.warning("[%s] Skipping missing image: %s", self.name, local_path)
                             continue

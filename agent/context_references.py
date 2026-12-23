@@ -176,6 +176,21 @@ UrlFetcher = Callable[[str], str | Awaitable[str]] | None
 Expansion = tuple[str | None, str | None]  # (warning, block) — exactly one side is set
 
 
+_DEFAULT_MAX_INLINE_REFERENCE_TOKENS = 32_000
+
+
+def _max_inline_reference_tokens() -> int:
+    """``context.max_inline_reference_tokens``: the most one ``@file`` may inline (0 = no cap)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        value = (load_config_readonly().get("context") or {}).get("max_inline_reference_tokens")
+        value = _DEFAULT_MAX_INLINE_REFERENCE_TOKENS if value is None else int(value)
+    except Exception:
+        value = _DEFAULT_MAX_INLINE_REFERENCE_TOKENS
+    return value if value > 0 else 10**12
+
+
 def format_reference_value(value: str) -> str:
     """Quote a value so ``REFERENCE_PATTERN`` (bare alternative ``\\S+``) reads it back whole.
     Mirrors ``formatRefValue`` in the desktop's directive-text.tsx."""
@@ -328,9 +343,11 @@ async def preprocess_context_references_async(
     # are assembled in ref order; the token-budget check runs once afterwards.
     hard_limit = max(1, int(context_length * 0.50))
     soft_limit = max(1, int(context_length * 0.25))
+    # A share of a 1M window is no bound at all; larger files are referenced on disk instead.
+    per_file = min(hard_limit, _max_inline_reference_tokens())
     tasks = (
         _expand_reference(ref, cwd_path, url_fetcher=url_fetcher, allowed_root=allowed_root_path,
-                          max_inline_tokens=hard_limit, own_home=own_home)
+                          max_inline_tokens=per_file, own_home=own_home)
         for ref in refs[:_MAX_EXPANDED_REFERENCES]
     )
     expanded = await asyncio.gather(*tasks)

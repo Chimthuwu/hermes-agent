@@ -13,6 +13,12 @@ class NvidiaProviderProfile(ProviderProfile):
     def _needs_strip(msg: Any) -> bool:
         return isinstance(msg, dict) and msg.get("role") == "tool" and ("name" in msg or "tool_name" in msg)
 
+    def get_max_tokens(self, model: str | None) -> int | None:
+        """GLM reasons inside the output budget: 16k truncated replies that fit after one retry at 32k."""
+        if str(model or "").lower().startswith("z-ai/glm"):
+            return 32768
+        return self.default_max_tokens
+
     def prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Copy-on-write: only tool messages that lose a field are copied
         (no deep copy of large tool outputs); untouched input returned as-is."""

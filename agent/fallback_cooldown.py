@@ -5,7 +5,7 @@ import math
 import time
 import hermes_time
 
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import TRANSIENT_REASONS, FailoverReason
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +17,30 @@ _RATE_LIMIT_FAILOVER_REASONS = frozenset({FailoverReason.rate_limit, FailoverRea
 # provider again (memory/swap exhaustion on constrained hosts). Rate-limit /
 # billing reasons keep their own longer cooldown.
 _FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+
+
+# Fallback entries that just failed, process-wide: every turn restores the primary and walks the
+# chain again, so without this an exhausted or stalled entry is retried (and waited on) each time.
+_QUOTA_BENCH_S = 1800.0
+_TRANSIENT_BENCH_S = 600.0
+_benched_fallbacks: dict[tuple, float] = {}
+
+
+def bench_failed_fallback(key: tuple, reason: FailoverReason | None, reset_at=None) -> None:
+    """Sit out the fallback entry being left because of *reason*. Request-specific reasons
+    (content policy, context size) say nothing about the backend and do not bench it."""
+    if reason in _RATE_LIMIT_FAILOVER_REASONS:
+        seconds = _provider_reset_delay(reset_at) or _QUOTA_BENCH_S
+    elif reason in TRANSIENT_REASONS:
+        seconds = _TRANSIENT_BENCH_S
+    else:
+        return
+    _benched_fallbacks[key] = hermes_time.deadline_clock() + seconds
+    logger.info("Fallback %s/%s benched for %.0f s (%s)", key[0], key[1], seconds, reason.value)
+
+
+def fallback_is_benched(key: tuple) -> bool:
+    return _benched_fallbacks.get(key, 0) > hermes_time.deadline_clock()
 
 
 def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:

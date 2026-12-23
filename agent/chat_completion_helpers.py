@@ -1966,12 +1966,16 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
     from agent.fallback_cooldown import (
-        _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
+        _arm_rate_limit_cooldown, _fallback_chain_exhausted, bench_failed_fallback,
+        fallback_is_benched, switch_deferred_by_reset,
     )
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    chain, left = agent._fallback_chain, agent._fallback_index - 1
+    if getattr(agent, "_fallback_activated", False) and 0 <= left < len(chain):
+        bench_failed_fallback(_fallback_entry_key(chain[left]), reason, reset_at=reset_at)
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
@@ -1981,6 +1985,12 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         if getattr(agent, "_unavailable_fallback_keys", None) is None:
             agent._unavailable_fallback_keys = set()
         unavailable = agent._unavailable_fallback_keys
+        # Skip a benched entry only while a healthy one follows it: never empty the chain.
+        if fallback_is_benched(fb_key) and any(
+                not fallback_is_benched(_fallback_entry_key(later))
+                for later in agent._fallback_chain[agent._fallback_index:]):
+            logger.info("Fallback skip: %s/%s failed recently", fb.get("provider"), fb.get("model"))
+            continue
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):

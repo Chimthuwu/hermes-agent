@@ -34,6 +34,10 @@ _NON_CODE_VERIFY_FILENAMES = frozenset(
     {"license", "licence", "notice", "authors", "contributors", "changelog", "codeowners"}
 )
 
+# Pure presentation files: the coding guidance says to leave these until the user likes the result.
+_VISUAL_EXTENSIONS = frozenset(
+    {".html", ".htm", ".css", ".scss", ".sass", ".less", ".svg", ".glsl", ".frag", ".vert", ".wgsl"})
+
 _FALSY_TOKENS = {"0", "false", "no", "off"}
 _TRUTHY_TOKENS = {"1", "true", "yes", "on"}
 
@@ -166,6 +170,15 @@ def _status_detail(status: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _guidance_enabled() -> bool:
+    try:
+        from agent.verify_hooks import coding_verify_guidance
+
+        return coding_verify_guidance() is not None
+    except Exception:
+        return False
+
+
 def build_verify_on_stop_nudge(
     *, session_id: str | None, changed_paths: Iterable[str], attempts: int=0, max_attempts: int=2,
 ) -> str | None:
@@ -180,6 +193,11 @@ def build_verify_on_stop_nudge(
         return None
     status, facts = snapshot
     if str(status.get("status") or "unverified") == "passed":
+        return None
+    # Visual-only edits in a project with no check command: do not demand an ad-hoc script.
+    # A project that declares a test/build command is still held to it.
+    if (not facts.get("verifyCommands") and all(Path(p).suffix.lower() in _VISUAL_EXTENSIONS for p in paths)
+            and _guidance_enabled()):
         return None
     unattributed = last_unattributed_run(
         session_id=status.get("session_id"), root=status.get("root"),

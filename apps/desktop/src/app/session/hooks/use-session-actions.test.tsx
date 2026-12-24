@@ -1196,6 +1196,32 @@ async function createWith(
 describe('startFreshSessionDraft', () => {
   afterEach(() => cleanup())
 
+  it('starts the next chat on the configured model, not a pick made earlier', async () => {
+    const requestGateway = vi.fn(
+      async (_method: string, _params?: Record<string, unknown>) =>
+        ({ session_id: 'rt-new', stored_session_id: 'stored-new' }) as never
+    )
+    let handle: HarnessHandle | null = null
+
+    setCurrentModel('picked/model')
+    setCurrentProvider('picked')
+    setCurrentModelSource('manual')
+    render(<Harness onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    act(() => handle!.startFreshSessionDraft())
+    await act(async () => {
+      await handle!.createBackendSessionForSend()
+    })
+
+    const create = requestGateway.mock.calls.find(([method]) => method === 'session.create')
+    expect(create).toBeDefined()
+    expect(create![1]).not.toHaveProperty('model')
+    expect(create![1]).not.toHaveProperty('provider')
+    // Nothing reaches back into an existing chat.
+    expect(requestGateway.mock.calls.some(([method]) => method === 'config.set')).toBe(false)
+  })
+
   it('can reset machine-bound session state without closing the current overlay route', async () => {
     const navigate = vi.fn()
     const requestGateway = vi.fn(async () => ({}) as never)

@@ -79,6 +79,7 @@ import {
   setCurrentCwd,
   setCurrentCwdExplicit,
   setCurrentCwdTransient,
+  setCurrentModelSource,
   setCurrentUsage,
   setFreshDraftReady,
   setIntroSeed,
@@ -503,7 +504,9 @@ export function useSessionActions({
       setCurrentUsage({ calls: 0, input: 0, output: 0, total: 0 })
       setSessionStartedAt(null)
       setTurnStartedAt(null)
-      // Follow the user's sticky pick, not the outgoing runtime/fallback display.
+      // A new chat starts on the configured model: an earlier chat's pick stays with that chat.
+      setCurrentModelSource('default')
+      // Repaint the saved route, not the outgoing runtime/fallback display (the draft refresh reseeds it).
       restoreComposerModelSelection()
       // Keep effort/fast/service tier: clearing the tier could downgrade Ultrafast.
       setYoloActive(false)

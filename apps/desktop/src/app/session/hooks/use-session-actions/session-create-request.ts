@@ -162,7 +162,9 @@ export async function desktopSessionCreateParams(
   capturedRoute = resolveNewChatOwnerRoute(),
   requestedProfile?: string,
   legacyProfileIntent = false,
-  includeComposerSelection = true
+  includeComposerSelection = true,
+  // False for chats created with no picker of their own (new tab, quick entry): they use the configured model.
+  includeModelPick = true
 ): Promise<Record<string, unknown>> {
   // Treat Send as the linearization point for the user's sticky selection. The
   // profile handshake below can yield long enough for background config/model
@@ -173,7 +175,7 @@ export async function desktopSessionCreateParams(
   // Shipping that stale value as an override pins every new chat to the old
   // model. Omit model/provider unless the source is 'manual'.
   const picked = composerPickForCreate(capturedRoute)
-  const isManualSelection = picked.source === 'manual'
+  const isManualSelection = includeModelPick && picked.source === 'manual'
 
   const selection = {
     effort: $currentReasoningEffort.get().trim(),

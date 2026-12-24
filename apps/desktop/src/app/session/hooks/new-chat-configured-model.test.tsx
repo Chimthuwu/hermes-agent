@@ -21,6 +21,13 @@ describe('new chats start on the configured model', () => {
     await expect(desktopSessionCreateParams('')).resolves.toMatchObject({ model: 'picked/model', provider: 'picked' })
   })
 
+  it('omits the saved pick for chats made without a picker (new tab)', async () => {
+    const params = await desktopSessionCreateParams('', undefined, undefined, false, true, false)
+
+    expect(params).not.toHaveProperty('model')
+    expect(params).not.toHaveProperty('provider')
+  })
+
   it('omits an earlier pick once a new chat resets the source', async () => {
     setCurrentModelSource('default')
     const params = await desktopSessionCreateParams('')

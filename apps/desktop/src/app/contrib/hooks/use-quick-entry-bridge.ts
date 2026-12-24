@@ -12,7 +12,7 @@ import {
   type QuickEntryWindowImage,
   setQuickEntrySubmitHandler
 } from '@/store/quick-entry'
-import { $gatewayState, $sessions } from '@/store/session'
+import { $gatewayState, $sessions, setCurrentModelSource } from '@/store/session'
 import { sessionTileDelegate } from '@/store/session-states'
 import { isAuxiliaryWindow } from '@/store/windows'
 
@@ -135,6 +135,8 @@ export function useQuickEntryBridge({ submitText, submitTextToNewSession }: Quic
         // Create and submit as one route-neutral operation so drift cannot
         // orphan the new session (#85590).
         try {
+          // Quick entry has no model picker: its new chat uses the configured model, not an earlier pick.
+          setCurrentModelSource('default')
           const created = await submitNewRef.current(text, correlationId)
           ack({ ok: true, runtimeSessionId: created.runtimeSessionId, sessionId: created.sessionId })
         } catch (error) {

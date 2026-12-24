@@ -81,7 +81,8 @@ export async function buildNewSessionTileCreate(
           capturedRoute,
           capturedProfile,
           options?.route === null || defaultTarget?.route === null,
-          workspaceMode !== 'bots'
+          workspaceMode !== 'bots',
+          false
         )),
         ...(pendingProject?.requestedProjectId ? { project_id: pendingProject.requestedProjectId } : {}),
         request_id: randomUuid()

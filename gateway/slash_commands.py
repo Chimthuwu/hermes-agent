@@ -1095,7 +1095,7 @@ class GatewaySlashCommandsMixin(
                                     except Exception:
                                         pass
                                 # Also stop local TTS playback
-                                from tools.voice_mode import stop_playback
+                                from speech.voice.mode import stop_playback
                                 stop_playback()
                                 text = "Playback stopped."
                             else:

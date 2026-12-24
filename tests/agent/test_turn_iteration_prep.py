@@ -112,3 +112,15 @@ def test_response_between_restarts_resets_the_bound(flag):
         restart_count = verdict.restart_count
     assert actions == ["continue"] * (3 * MAX_RETRIES)
     assert agent.steered == []
+
+
+def test_every_fallback_entry_can_be_tried_before_the_rebuilt_limit():
+    """A chain longer than ``max_retries`` is not cut off part way, and is still bounded."""
+    agent = _agent()
+    agent._fallback_chain = [{}] * 7
+    restart_count, verdicts = 0, []
+    while len(verdicts) < 20 and (not verdicts or verdicts[-1].action != "break"):
+        verdicts.append(_apply(agent, "restart_with_rebuilt_messages", restart_count))
+        restart_count = verdicts[-1].restart_count
+    assert [v.action for v in verdicts] == ["continue"] * (MAX_RETRIES + 7) + ["break"]
+    assert verdicts[-1]._turn_exit_reason == "rebuilt_restart_limit_exceeded"

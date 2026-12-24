@@ -736,13 +736,15 @@ def finalize_turn(
         and messages[-1].get("role") == "tool"
         and not (getattr(agent, "_current_streamed_assistant_text", "") or "").strip()
     ):
-        _turn_exit_reason = "pending_tool_result"
+        # A restart limit is the real cause of its own stop: keep that reason and its copy.
+        if _turn_exit_reason != "rebuilt_restart_limit_exceeded":
+            _turn_exit_reason = "pending_tool_result"
         failed = True
         final_response = ""
         try:
             if agent._turn_completion_explainer_enabled():
                 final_response = (
-                    agent._format_turn_completion_explanation("pending_tool_result", None) or ""
+                    agent._format_turn_completion_explanation(_turn_exit_reason, None) or ""
                 )
         except Exception:
             final_response = ""

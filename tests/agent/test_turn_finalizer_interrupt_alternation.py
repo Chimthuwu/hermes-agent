@@ -125,7 +125,7 @@ def _interrupted_tool_tail():
     ]
 
 
-def _finalize(agent, messages, *, interrupted, final_response=None):
+def _finalize(agent, messages, *, interrupted, final_response=None, exit_reason="interrupted_by_user"):
     return finalize_turn(
         agent,
         final_response=final_response,
@@ -139,7 +139,7 @@ def _finalize(agent, messages, *, interrupted, final_response=None):
         user_message="edit the file",
         original_user_message="edit the file",
         _should_review_memory=False,
-        _turn_exit_reason="interrupted_by_user",
+        _turn_exit_reason=exit_reason,
     )
 
 
@@ -241,6 +241,20 @@ def test_non_interrupted_tool_tail_gets_visible_close():
     assert agent.persisted_messages[-1]["role"] == "assistant"
     follow_on = agent.persisted_messages + [{"role": "user", "content": "continue"}]
     _assert_no_tool_then_user(follow_on)
+
+
+def test_tool_tail_keeps_a_restart_limit_reason():
+    """A turn cut off by the fallback restart limit says so, and still closes the tool tail."""
+    agent = _StubAgent()
+    messages = _pending_tool_result_tail()
+    result = _finalize(
+        agent, messages, interrupted=False, exit_reason="rebuilt_restart_limit_exceeded"
+    )
+
+    assert result["turn_exit_reason"] == "rebuilt_restart_limit_exceeded"
+    assert result["failed"] is True
+    assert messages[-1]["role"] == "assistant"
+    assert messages[-1]["content"].strip()
 
 
 def test_tool_tail_preserves_incremental_persistence_failure():

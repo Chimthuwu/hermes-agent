@@ -314,6 +314,13 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             adapter._voice_input_callback = None
         return t("gateway.voice.channel_left")
 
+    def _quiet_voice_call(self, source: SessionSource) -> bool:
+        """A spoken turn inside a Discord call, with voice tool progress switched off."""
+        if source.platform != Platform.DISCORD or self._voice_realtime_binding_for_chat(source) is None:
+            return False
+        from plugins.platforms.discord.voice.conversation import load_settings
+        return not load_settings()["tool_progress"]
+
     def _voice_ack_guild_for(self, source: SessionSource) -> Optional[int]:
         """Guild whose voice call is bound to *source*'s text channel on the bot that ANSWERS it.
         Under multiplexing a secondary profile's call lives on its own adapter, never the default's

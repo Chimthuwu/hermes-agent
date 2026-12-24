@@ -33,9 +33,10 @@
       "kind": "SLASH",
       "files": [
         "plugins/platforms/discord/adapter.py",
-        "plugins/platforms/discord/voice/receiver.py"
+        "plugins/platforms/discord/voice/receiver.py",
+        "plugins/platforms/discord/voice/conversation.py"
       ],
-      "behaviour": "Interactive voice panel (VoicePanelView), auto-leave settings."
+      "behaviour": "Interactive voice panel (VoicePanelView), auto-leave, talk-over and pause settings; spoken follow-ups steer a busy task; voice_listen_users limits who is transcribed."
     },
     {
       "name": "vc",

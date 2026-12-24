@@ -14,6 +14,7 @@ import time
 from collections import defaultdict
 
 from plugins.platforms.discord.ffmpeg_utils import resolve_ffmpeg_executable
+from plugins.platforms.discord.voice.conversation import pcm_rms
 from plugins.platforms.discord.voice.speaker import note_packet_speaker, packet_speaker
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,8 @@ class VoiceReceiver:
     MIN_SPEECH_DURATION = 0.5  # minimum seconds to process (skip noise)
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
+    MAX_GAP_SECONDS = 1.0      # longest pause restored inside one utterance
+    PRE_ROLL_SECONDS = 1.0     # audio kept while the bot talks, so an interruption keeps its start
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
     DAVE_MAGIC_MARKER = b"\xfa\xfa"  # last 2 bytes of every DAVE protocol frame
     # davey decrypt-failure reasons that mean the frame is plain Opus, not ciphertext.
@@ -63,6 +66,15 @@ class VoiceReceiver:
         # and the first to finish must not re-open capture under the other.
         self._pause_depth = 0
         self._paused = False
+        # Barge-in: keep listening while the bot talks, and report sustained speech.
+        self.barge_in = False
+        self.barge_in_ms = 250
+        self.barge_in_rms = 700.0
+        self.on_speech_onset = None  # called from the socket thread with a user id
+        self._voiced_ms: dict[int, int] = {}
+        self._interrupting: set[int] = set()  # SSRCs whose speech interrupted playback
+        self._last_rtp_time: dict[int, int] = {}
+        self._carried: set[int] = set()  # SSRCs already mid-utterance when playback began
         # Debug logging counter (instance-level to avoid cross-instance races)
         self._packet_debug_count = 0
         self._dave_fail_count = 0
@@ -194,12 +206,65 @@ class VoiceReceiver:
         )
 
     def pause(self):
+        if not self._paused:
+            with self._lock:
+                self._carried = {ssrc for ssrc, buf in self._buffers.items() if buf}
         self._pause_depth += 1
         self._paused = True
 
     def resume(self):
         self._pause_depth = max(0, self._pause_depth - 1)
         self._paused = self._pause_depth > 0
+        if not self._paused and self.barge_in:
+            # Whatever was heard under playback without being an interruption is echo or noise.
+            with self._lock:
+                for ssrc in list(self._buffers):
+                    if ssrc not in self._interrupting and ssrc not in self._carried:
+                        self._buffers.pop(ssrc, None)
+                        self._last_packet_time.pop(ssrc, None)
+                        self._capture_speaker.pop(ssrc, None)
+                self._voiced_ms.clear()
+
+    def is_speaking(self, user_id: int, within: float = 0.4) -> bool:
+        """True while packets from *user_id* are still arriving."""
+        now = time.monotonic()
+        with self._lock:
+            return any(
+                now - last < within
+                and (self._ssrc_to_user.get(ssrc) or self._capture_speaker.get(ssrc)) == user_id
+                for ssrc, last in self._last_packet_time.items())
+
+    def _append_pcm(self, ssrc: int, pcm: bytes, rtp_time: int) -> None:
+        """Append one packet (lock held). Discord sends nothing while a speaker is quiet, so the
+        pause is restored from the RTP clock; without it the words on either side run together."""
+        buf = self._buffers[ssrc]
+        previous = self._last_rtp_time.get(ssrc)
+        if buf and previous is not None:
+            gap = ((rtp_time - previous) & 0xFFFFFFFF) - 960  # samples missing before this packet
+            if 0 < gap < self.SAMPLE_RATE * 60:
+                gap = min(gap, int(self.SAMPLE_RATE * self.MAX_GAP_SECONDS))
+                buf.extend(bytes(gap * self.CHANNELS * 2))
+        self._last_rtp_time[ssrc] = rtp_time
+        buf.extend(pcm)
+
+    def _track_barge_in(self, ssrc: int, pcm: bytes, user_id: int) -> int:
+        """While the bot talks (lock held): trim to the pre-roll until speech is sustained, then
+        return the user id once. 0 otherwise."""
+        if ssrc in self._interrupting:
+            return 0
+        voiced = self._voiced_ms.get(ssrc, 0)
+        voiced = voiced + 20 if pcm_rms(pcm) >= self.barge_in_rms else max(0, voiced - 20)
+        self._voiced_ms[ssrc] = voiced
+        if voiced >= self.barge_in_ms and user_id:
+            self._interrupting.add(ssrc)
+            return user_id
+        if ssrc in self._carried:
+            return 0  # words from before playback are never trimmed
+        keep = int(self.SAMPLE_RATE * self.PRE_ROLL_SECONDS) * self.CHANNELS * 2
+        buf = self._buffers[ssrc]
+        if len(buf) > keep:
+            del buf[: len(buf) - keep]
+        return 0
 
     # --- SSRC -> user_id mapping via SPEAKING opcode hook ---
 
@@ -276,7 +341,7 @@ class VoiceReceiver:
     # --- Packet handler (called from SocketReader thread) ---
 
     def _on_packet(self, data: bytes):
-        if not self._running or self._paused:
+        if not self._running or (self._paused and not self.barge_in):
             return
 
         # One consistent credential generation for this packet — a refresh
@@ -298,7 +363,7 @@ class VoiceReceiver:
                 logger.debug("Skipped non-RTP: byte0=0x%02x byte1=0x%02x", data[0], data[1])
             return
         first_byte = data[0]
-        _, _, seq, _timestamp, ssrc = struct.unpack_from(">BBHII", data, 0)
+        _, _, seq, rtp_time, ssrc = struct.unpack_from(">BBHII", data, 0)
         if ssrc == self._bot_ssrc:
             return
         # Calculate dynamic RTP header size (RFC 9335 / rtpsize mode)
@@ -430,8 +495,11 @@ class VoiceReceiver:
             self._decode_ok += 1
             with self._lock:
                 note_packet_speaker(self, ssrc, user_id)
-                self._buffers[ssrc].extend(pcm)
+                self._append_pcm(ssrc, pcm, rtp_time)
                 self._last_packet_time[ssrc] = time.monotonic()
+                onset = self._track_barge_in(ssrc, pcm, user_id) if self._paused else 0
+            if onset and self.on_speech_onset:
+                self.on_speech_onset(onset)
         except Exception as e:
             with self._lock:
                 self._decoders.pop(ssrc, None)
@@ -516,12 +584,16 @@ class VoiceReceiver:
             ssrc_user_map = dict(self._ssrc_to_user)
             ssrc_list = list(self._buffers.keys())
             for ssrc in ssrc_list:
+                if self._paused and ssrc not in self._interrupting and ssrc not in self._carried:
+                    continue
                 last_time = self._last_packet_time.get(ssrc, now)
                 silence_duration = now - last_time
                 buf = self._buffers[ssrc]
                 # 48kHz, 16-bit, stereo = 192000 bytes/sec
                 buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
                 if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
+                    self._interrupting.discard(ssrc)
+                    self._carried.discard(ssrc)
                     captured = self._capture_speaker.pop(ssrc, 0)
                     # SPEAKING mapping, else the speaker every packet in the buffer named.
                     user_id = ssrc_user_map.get(ssrc) or captured
@@ -534,6 +606,9 @@ class VoiceReceiver:
                     self._buffers.pop(ssrc, None)
                     self._last_packet_time.pop(ssrc, None)
                     self._capture_speaker.pop(ssrc, None)
+                    self._interrupting.discard(ssrc)
+                    self._carried.discard(ssrc)
+                    self._voiced_ms.pop(ssrc, None)
         return completed
 
     def drain_pending(self) -> list:
@@ -582,6 +657,8 @@ class VoiceReceiver:
     def discard_pending(self) -> None:
         """Drop buffered PCM that no poll or flush has emitted yet."""
         with self._lock:
+            self._interrupting.clear()
+            self._carried.clear()
             self._buffers.clear()
             self._last_packet_time.clear()
             self._capture_speaker.clear()

@@ -4293,7 +4293,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
-                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
+                    # An adapter in a live call speaks in the background so the turn is not held open.
+                    speak = getattr(self, "speak_reply_in_call", None)
+                    voice_only = event.voice_reply_consumed and not event.voice_text_mirror
+                    if voice_only or speak is None or not await speak(event, text_content):
+                        _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
                 # TTS plays before text; generated files are removed afterwards.
                 _tts_caption_delivered = False
                 for _tts_index, _tts_path in enumerate(_tts_paths):

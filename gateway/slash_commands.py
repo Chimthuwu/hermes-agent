@@ -1085,6 +1085,8 @@ class GatewaySlashCommandsMixin(
                             elif value in ("voice_only", "all", "off"):
                                 text = await self._voice_panel_apply_mode(event, value)
                                 new_mode = value
+                            elif value in ("barge_in", "pause"):
+                                text = adapter.change_voice_conversation(value)
                             elif value == "shut_up":
                                 guild_id = self._get_guild_id(event)
                                 if guild_id and adapter is not None:

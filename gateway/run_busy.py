@@ -988,7 +988,9 @@ class GatewayBusySessionMixin:
             _steer_all_voice = bool(_steer_media_urls) and (
                 len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
             )
-            if steer_text and (plain_text or _steer_all_voice) and agent_live and hasattr(running_agent, "steer"):
+            # Voice-channel speech arrives already transcribed: VOICE type, no attachment.
+            spoken_text = event.message_type == MessageType.VOICE and not _steer_media_urls
+            if steer_text and (plain_text or spoken_text or _steer_all_voice) and agent_live and hasattr(running_agent, "steer"):
                 steered = self._try_agent_verb(
                     running_agent, "steer", steer_text, session_key, event=event
                 )

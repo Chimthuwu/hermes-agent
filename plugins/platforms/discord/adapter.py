@@ -11,6 +11,7 @@ Uses discord.py library for:
 """
 
 import asyncio
+import contextlib
 import datetime as dt
 import hashlib
 import inspect
@@ -331,6 +332,7 @@ try:
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
+from plugins.platforms.discord.voice import conversation
 from plugins.platforms.discord.voice.receiver import VoiceReceiver
 
 from gateway.config import Platform, PlatformConfig, discord_channel_id_from_link
@@ -3155,7 +3157,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._voice_clients[guild_id] = vc
             self._reset_voice_timeout(guild_id)
             self._bind_voice_text_channel(guild_id, text_channel_id, source)
-            receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
+            listeners = conversation.listen_user_ids()
+            receiver = VoiceReceiver(vc, allowed_user_ids=listeners or self._allowed_user_ids)
             try:
                 receiver.start()
             except Exception as e:
@@ -3169,6 +3172,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 await vc.disconnect(force=True)
                 raise
             self._voice_receivers[guild_id] = receiver
+            self._configure_voice_receiver(guild_id, receiver)
             self._voice_listen_tasks[guild_id] = asyncio.ensure_future(self._voice_listen_loop(guild_id))
 
             # Grok Voice speaks through the mixer, so it forces a mixer install even with the
@@ -3190,6 +3194,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     logger.warning("Grok Voice needs the voice mixer, which is not installed (guild=%d); "
                                    "using the classic voice pipeline instead", guild_id)
                 else:
+                    receiver.barge_in = False  # the live voice model handles turn-taking itself
                     calls.start(guild_id, rt_cfg)
 
             return True
@@ -3214,8 +3219,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             guild = self._client.get_guild(guild_id) if self._client is not None else None
             captured_for = self._voice_text_channels.get(guild_id)
             for user_id, pcm_data in pending_inputs:
-                if self._is_allowed_user(str(user_id), guild=guild, is_dm=False):
+                if self._voice_may_listen(guild_id, user_id):
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+            # A half-sentence still waiting for its ending is sent as it is.
+            for key, (text, held_for, _deadline) in list(self._voice_held().items()):
+                if key[0] == guild_id:
+                    self._voice_held().pop(key, None)
+                    await self._dispatch_voice_transcript(guild_id, key[1], text, held_for)
+            self._forget_voice_conversation(guild_id)
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
@@ -3311,6 +3322,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def stop_voice_playback(self, guild_id: int) -> bool:
         """Stop any active voice playback in the guild (both mixer and legacy paths)."""
+        self._voice_epochs()[guild_id] = self._voice_epochs().get(guild_id, 0) + 1
         vc = self._voice_clients.get(guild_id)
         if not vc or not vc.is_connected():
             return False
@@ -3325,6 +3337,162 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             vc.stop()
             stopped = True
         return stopped
+
+    # --- Natural conversation: interruption, spoken replies, utterance assembly ---
+
+    def _voice_epochs(self) -> dict[int, int]:
+        """Per guild, bumped by every stop; playback started under an older number is abandoned."""
+        if not hasattr(self, "_voice_epoch_map"):
+            self._voice_epoch_map: dict[int, int] = {}
+        return self._voice_epoch_map
+
+    def _configure_voice_receiver(self, guild_id: int, receiver: Any) -> None:
+        settings = conversation.load_settings()
+        receiver.SILENCE_THRESHOLD = max(0.4, settings["end_silence"])
+        receiver.barge_in = settings["barge_in"]
+        receiver.barge_in_ms = settings["barge_in_ms"]
+        receiver.barge_in_rms = settings["barge_in_rms"]
+        loop = asyncio.get_running_loop()
+        receiver.on_speech_onset = lambda user_id: loop.call_soon_threadsafe(self._barge_in, guild_id, user_id)
+
+    def _voice_may_listen(self, guild_id: int, user_id: int) -> bool:
+        guild = self._client.get_guild(guild_id) if self._client is not None else None
+        member = guild.get_member(int(user_id)) if guild else None
+        if getattr(member, "bot", False) is True:
+            return False
+        listeners = conversation.listen_user_ids()
+        if listeners:
+            return str(user_id) in listeners
+        return self._is_allowed_user(str(user_id), guild=guild, is_dm=False)
+
+    def _barge_in(self, guild_id: int, user_id: int) -> None:
+        if self._voice_may_listen(guild_id, user_id):
+            logger.info("Voice barge-in (guild=%d): stopping playback", guild_id)
+            self.stop_voice_playback(guild_id)
+
+    async def speak_reply_in_call(self, event: Any, text: str) -> bool:
+        """Speak a reply sentence by sentence without holding up the turn. False when this chat
+        has no voice call, so the caller synthesises it the ordinary way."""
+        chat_id = str(event.source.chat_id)
+        guild_id = next((gid for gid, ch in self._voice_text_channels.items()
+                         if str(ch) == chat_id and self.is_in_voice_channel(gid)), None)
+        if guild_id is None:
+            return False
+        chunks = conversation.speech_chunks(self.prepare_tts_text(text), conversation.load_settings()["spoken_limit"])
+        if not chunks:
+            return False
+        if not hasattr(self, "_voice_speech_tasks"):
+            self._voice_speech_tasks: dict[int, asyncio.Task] = {}
+        previous = self._voice_speech_tasks.get(guild_id)
+        if previous and not previous.done():
+            self.stop_voice_playback(guild_id)  # a newer reply replaces the older one
+        epoch = self._voice_epochs().get(guild_id, 0)
+        self._voice_speech_tasks[guild_id] = asyncio.create_task(
+            self._speak_chunks(guild_id, event.source, chunks, epoch))
+        return True
+
+    async def _speak_chunks(self, guild_id: int, source: Any, chunks: list[str], epoch: int) -> None:
+        def current() -> bool:
+            return self._voice_epochs().get(guild_id, 0) == epoch
+
+        synth = lambda text: asyncio.create_task(self._synthesize_auto_tts(text, source))
+        pending, made = synth(chunks[0]), []
+        started = time.monotonic()
+        try:
+            for index, chunk in enumerate(chunks):
+                paths, requested = await pending
+                made += [*paths, requested]
+                pending = synth(chunks[index + 1]) if index + 1 < len(chunks) and current() else None
+                if not current():
+                    break
+                if not paths:
+                    logger.warning("Voice reply synthesis produced no audio (guild=%d)", guild_id)
+                for path in paths:
+                    if current():
+                        self._note_spoken(guild_id, chunk)
+                        if index == 0:
+                            logger.info("Voice timing: first audio %.2fs after the reply text (%d part(s))",
+                                        time.monotonic() - started, len(chunks))
+                        await self.play_in_voice_channel(guild_id, path)
+                        self._note_spoken(guild_id, chunk)
+                if pending is None:
+                    break
+        except Exception as e:
+            logger.warning("Spoken reply failed: %s", e, exc_info=True)
+        finally:
+            if pending is not None and not pending.done():
+                # Let the synthesis thread finish so its file can be removed too.
+                with contextlib.suppress(Exception):
+                    paths, requested = await pending
+                    made += [*paths, requested]
+            for path in made:
+                if path:
+                    with contextlib.suppress(OSError):
+                        os.remove(path)
+
+    ECHO_MEMORY_SECONDS = 15.0
+    HELD_EXPIRY_SECONDS = 10.0
+
+    def _note_spoken(self, guild_id: int, text: str) -> None:
+        if not hasattr(self, "_voice_spoken_map"):
+            self._voice_spoken_map: dict[int, dict[str, float]] = {}
+        self._voice_spoken_map.setdefault(guild_id, {})[text] = time.monotonic()
+
+    def _recently_spoken(self, guild_id: int) -> str:
+        spoken = getattr(self, "_voice_spoken_map", {}).get(guild_id, {})
+        cutoff = time.monotonic() - self.ECHO_MEMORY_SECONDS
+        for text in [t for t, at in spoken.items() if at < cutoff]:
+            spoken.pop(text)
+        return " ".join(spoken)
+
+    def _forget_voice_conversation(self, guild_id: int) -> None:
+        """Leaving a call: cancel queued speech and forget what was said or half-heard."""
+        self._voice_epochs()[guild_id] = self._voice_epochs().get(guild_id, 0) + 1
+        getattr(self, "_voice_spoken_map", {}).pop(guild_id, None)
+        for key in [k for k in self._voice_held() if k[0] == guild_id]:
+            self._voice_held().pop(key)
+
+    async def _accept_voice_transcript(self, guild_id: int, user_id: int, transcript: str, captured_for: Any) -> None:
+        """Drop echoes, act on "stop", and hold a sentence that stops mid-thought."""
+        held = self._voice_held().pop((guild_id, user_id), None)
+        if conversation.is_echo(transcript, self._recently_spoken(guild_id)):
+            logger.info("Dropping echoed reply heard from user %d", user_id)
+        elif conversation.is_stop_phrase(transcript):
+            self.stop_voice_playback(guild_id)
+            return
+        else:
+            held_text = held[0] + " " if held and held[1] == captured_for else ""
+            transcript = held_text + transcript
+            if conversation.looks_incomplete(transcript):
+                deadline = time.monotonic() + conversation.load_settings()["continue_window"]
+                self._voice_held()[(guild_id, user_id)] = (transcript, captured_for, deadline)
+                return
+            await self._dispatch_voice_transcript(guild_id, user_id, transcript, captured_for)
+            return
+        if held:
+            self._voice_held()[(guild_id, user_id)] = held
+
+    def _voice_held(self) -> dict:
+        if not hasattr(self, "_voice_held_map"):
+            self._voice_held_map: dict = {}
+        return self._voice_held_map
+
+    async def _flush_held_transcripts(self, guild_id: int, receiver: Any) -> None:
+        """Send a held half-sentence once its speaker has stayed quiet."""
+        now = time.monotonic()
+        for key, (text, captured_for, deadline) in list(self._voice_held().items()):
+            if key[0] != guild_id or now < deadline or receiver.is_speaking(key[1]):
+                continue
+            self._voice_held().pop(key, None)
+            if now - deadline < self.HELD_EXPIRY_SECONDS:  # older means the call was interrupted
+                await self._dispatch_voice_transcript(guild_id, key[1], text, captured_for)
+
+    async def _dispatch_voice_transcript(self, guild_id: int, user_id: int, transcript: str, captured_for: Any) -> None:
+        if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
+            logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
+            return
+        if self._voice_input_callback:
+            await self._voice_input_callback(guild_id=guild_id, user_id=user_id, transcript=transcript)
 
     def connected_voice_channel_id(self, guild_id: int) -> Optional[int]:
         """ID of the voice channel the bot is currently connected to, or None."""
@@ -3431,7 +3599,34 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "member_count": (info or {}).get("member_count", 0),
             "members": (info or {}).get("members", []),
             "auto_leave_seconds": self.voice_auto_leave_seconds(),
+            **self._voice_conversation_state(),
         }
+
+    def _voice_conversation_state(self) -> dict[str, Any]:
+        settings = conversation.load_settings()
+        listeners = conversation.listen_user_ids()
+        return {
+            "barge_in": settings["barge_in"],
+            "pause": conversation.pause_label(settings["end_silence"]),
+            "listening_to": f"{len(listeners)} chosen user(s)" if listeners else "allowed users",
+        }
+
+    def change_voice_conversation(self, action: str) -> str:
+        """Panel action: flip barge-in or cycle the pause length; applies to live calls at once."""
+        settings = conversation.load_settings()
+        if action == "barge_in":
+            value = not settings["barge_in"]
+            conversation.save_setting("barge_in", value)
+            notice = "Talking over me now stops me." if value else "Talking over me is ignored."
+        else:
+            value = conversation.next_pause(settings["end_silence"])
+            conversation.save_setting("end_silence", value)
+            notice = f"Pause before I answer: {conversation.pause_label(value)}."
+        calls = getattr(self, "_voice_live_calls", None)
+        for guild_id, receiver in list(self._voice_receivers.items()):
+            if calls is None or not calls.has_session(guild_id):
+                self._configure_voice_receiver(guild_id, receiver)
+        return notice
 
     def voice_auto_leave_seconds(self) -> int:
         """Current voice-channel inactivity timeout in seconds (0 = never auto-leave)."""
@@ -3652,14 +3847,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 completed = receiver.check_silence()
                 # Each utterance keeps the binding it was collected under, not one set during an earlier STT.
                 captured_for = self._voice_text_channels.get(guild_id)
-                # Pass guild so role checks stay guild-scoped.
-                _vc_guild = self._client.get_guild(guild_id) if self._client is not None else None
                 for user_id, pcm_data in completed:
-                    if not self._is_allowed_user(str(user_id), guild=_vc_guild, is_dm=False):
+                    if not self._voice_may_listen(guild_id, user_id):
                         continue
                     # User speech is activity too; keeps active listeners connected.
                     self._reset_voice_timeout(guild_id)
                     await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                await self._flush_held_transcripts(guild_id, receiver)
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -3672,6 +3866,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         wav_path = tmp_f.name
         tmp_f.close()
         try:
+            stt_started = time.monotonic()
             await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
             from speech.transcription.transcriber import transcribe_audio
             result = await asyncio.to_thread(transcribe_audio, wav_path)
@@ -3681,13 +3876,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if not transcript or is_whisper_hallucination(transcript):
                 return
             logger.info("Voice input from user %d (%d chars)", user_id, len(transcript))
-            if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
-                logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
-                return
-            if self._voice_input_callback:
-                await self._voice_input_callback(
-                    guild_id=guild_id, user_id=user_id, transcript=transcript,
-                )
+            logger.info("Voice timing: audio %.1fs, transcribed in %.2fs",
+                        len(pcm_data) / 192_000, time.monotonic() - stt_started)
+            await self._accept_voice_transcript(guild_id, user_id, transcript, captured_for)
         except Exception as e:
             # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".
             _ff_err = getattr(e, "stderr", None)
@@ -6076,6 +6267,8 @@ def _voice_panel_embed(mode: str, state: dict, status: str):
         name="Status", inline=False,
         value=_truncate_discord_component_text(status or "\u2014", _DISCORD_EMBED_FIELD_VALUE_LIMIT),
     )
+    if "listening_to" in state:
+        embed.add_field(name="Listening to", value=state["listening_to"], inline=False)
     embed.set_footer(text=_VOICE_PANEL_FOOTER)
     return embed
 
@@ -6090,6 +6283,7 @@ def _voice_panel_content(mode: str, state: dict, status: str) -> str:
         f"**Voice channel:** {_voice_panel_channel_value(state)}",
         f"**Auto-leave timeout:** {_voice_panel_auto_leave_label(state.get('auto_leave_seconds'))}",
         f"**Status:** {status}",
+        *([f"**Listening to:** {state['listening_to']}"] if "listening_to" in state else []),
         f"*{_VOICE_PANEL_FOOTER}*",
     ])
 
@@ -6630,6 +6824,17 @@ def _define_discord_view_classes() -> None:
                 custom_id="voice_shut_up", emoji="🔇")
             shutup_btn.callback = self._on_shut_up
             self.add_item(shutup_btn)
+            barge = self.state.get("barge_in", True)
+            barge_btn = discord.ui.Button(
+                label=f"Talk-over: {'On' if barge else 'Off'}", style=discord.ButtonStyle.secondary,
+                custom_id="voice_barge_in")
+            barge_btn.callback = self._on_barge_in
+            self.add_item(barge_btn)
+            pause_btn = discord.ui.Button(
+                label=f"Pause: {self.state.get('pause', 'Normal')}", style=discord.ButtonStyle.secondary,
+                custom_id="voice_pause")
+            pause_btn.callback = self._on_pause
+            self.add_item(pause_btn)
 
         async def _apply(self, interaction: discord.Interaction, value: str) -> None:
             """Run one panel action and repaint the card with the returned state/status."""
@@ -6668,6 +6873,12 @@ def _define_discord_view_classes() -> None:
 
         async def _on_shut_up(self, interaction: discord.Interaction):
             await self._apply(interaction, "shut_up")
+
+        async def _on_barge_in(self, interaction: discord.Interaction):
+            await self._apply(interaction, "barge_in")
+
+        async def _on_pause(self, interaction: discord.Interaction):
+            await self._apply(interaction, "pause")
 
         # No on_timeout: this view must not expire.
 

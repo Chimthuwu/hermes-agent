@@ -1987,6 +1987,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 disp, tool_progress_enabled=False, _thinking_enabled=False, _native_slack_task_cards=False,
                 needs_progress_queue=False,
             )
+        if (str(getattr(message_type, "value", message_type) or "").lower() == "voice"
+                and self._quiet_voice_call(source)):
+            disp = dataclasses.replace(disp, tool_progress_enabled=False)
         turn_ctx, turn_runner, _cleanup_adapter = self._run_agent_build_turn_context(
             disp, AIAgent, message=message, source=source, session_key=session_key,
             run_generation=run_generation, context_prompt=context_prompt, history=history,

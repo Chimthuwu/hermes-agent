@@ -88,6 +88,73 @@ class TestCliSkinPromptIntegration:
         assert get_active_skin().name == "ares"
         assert cli._app.style is not None
 
+    def test_theme_plugin_command_refreshes_live_tui(self):
+        cli = _make_cli_stub()
+        from hermes_cli import skin_engine
+
+        # Simulate a plugin command (e.g. /theme) persisting a new skin to config
+        # without touching the in-process skin cache.
+        with patch("hermes_cli.skin_engine.init_skin_from_config", side_effect=lambda cfg: skin_engine.set_active_skin("ares")) as init,              patch("hermes_cli.config.load_config", return_value={"display": {"skin": "ares"}}),              patch("cli._ACCENT") as accent:
+            cli._refresh_live_skin()
+
+        init.assert_called_once()
+        accent.reset.assert_called_once()
+        assert get_active_skin().name == "ares"
+        assert cli._app.style is not None
+        cli._invalidate.assert_called()
+
+    def test_run_plugin_slash_command_refreshes_after_theme(self):
+        cli = _make_cli_stub()
+        cli._clarify_callback = lambda *a, **k: None
+        cli.session_id = "test"
+
+        with patch("hermes_cli.gateway_plugin_commands.run", return_value="Theme: Nord (skin nord)."),              patch.object(cli, "_refresh_live_skin") as refresh:
+            result = cli._run_plugin_slash_command("/theme", "nord")
+
+        assert result == "Theme: Nord (skin nord)."
+        refresh.assert_called_once()
+
+    def test_run_plugin_slash_command_does_not_refresh_on_gone(self):
+        cli = _make_cli_stub()
+        from hermes_cli import gateway_plugin_commands
+
+        with patch("hermes_cli.gateway_plugin_commands.run", return_value=gateway_plugin_commands.GONE), \
+             patch.object(cli, "_refresh_live_skin") as refresh:
+            result = cli._run_plugin_slash_command("/theme", "missing")
+
+        assert result is gateway_plugin_commands.GONE
+        refresh.assert_not_called()
+
+    def test_run_plugin_slash_command_refreshes_after_local_theme_handler(self):
+        cli = _make_cli_stub()
+        cli._clarify_callback = lambda *a, **k: None
+        cli.session_id = "test"
+
+        with patch("hermes_cli.gateway_plugin_commands.run", return_value=""), \
+             patch("hermes_cli.plugins.get_plugin_command_handler", return_value=lambda *a, **k: "Theme: Nord (skin nord)."), \
+             patch("hermes_cli.plugin_command_dispatch.invoke_plugin_command", return_value="Theme: Nord (skin nord)."), \
+             patch("hermes_cli.plugins.resolve_plugin_command_result", side_effect=lambda x: x), \
+             patch.object(cli, "_refresh_live_skin") as refresh:
+            cli._run_plugin_slash_command("/theme", "nord")
+
+        refresh.assert_called_once()
+
+    def test_run_plugin_slash_command_no_refresh_on_local_handler_exception(self):
+        cli = _make_cli_stub()
+        cli._clarify_callback = lambda *a, **k: None
+        cli.session_id = "test"
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        with patch("hermes_cli.gateway_plugin_commands.run", return_value=""), \
+             patch("hermes_cli.plugins.get_plugin_command_handler", return_value=boom), \
+             patch("hermes_cli.plugin_command_dispatch.invoke_plugin_command", side_effect=boom), \
+             patch.object(cli, "_refresh_live_skin") as refresh:
+            cli._run_plugin_slash_command("/theme", "nord")
+
+        refresh.assert_not_called()
+
 
 class TestCompactBannerSkinIntegration:
 

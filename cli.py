@@ -1310,14 +1310,34 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             self._console_print(f"[bold red]{_t('cli.quick.error', error=str(e))}[/]")
         return True
 
+    def _refresh_live_skin(self) -> None:
+        """Re-read the active skin from config and repaint the running TUI.
+
+        Plugin commands (e.g. /theme) may persist a new display.skin via an
+        external config write; this syncs the in-process skin cache and the
+        prompt_toolkit style so the change is visible immediately.
+        """
+        try:
+            from hermes_cli.config import load_config
+            from hermes_cli.skin_engine import init_skin_from_config
+            from cli import _ACCENT
+            init_skin_from_config(load_config())
+            _ACCENT.reset()
+            self._apply_tui_skin_style()
+        except Exception:
+            pass
+
     def _run_plugin_slash_command(self, base_cmd: str, user_args: str):
         from hermes_cli import gateway_plugin_commands
-        answered = gateway_plugin_commands.run(self, base_cmd.lstrip("/"), user_args)
+        cmd_name = base_cmd.lstrip("/")
+        answered = gateway_plugin_commands.run(self, cmd_name, user_args)
         if answered:
+            if cmd_name in {"theme", "skin"} and answered is not gateway_plugin_commands.GONE:
+                self._refresh_live_skin()
             return answered  # ran beside the plugin's hooks, tools and MCP servers in the gateway, or GONE
         from hermes_cli.plugin_command_dispatch import invoke_plugin_command
         from hermes_cli.plugins import get_plugin_command_handler, resolve_plugin_command_result
-        plugin_handler = get_plugin_command_handler(base_cmd.lstrip("/"))
+        plugin_handler = get_plugin_command_handler(cmd_name)
         if not plugin_handler:
             return
         session_id = getattr(self, "session_id", None) or ""
@@ -1331,6 +1351,9 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
                 _cprint(str(result))
         except Exception as e:
             _cprint(f"\033[1;31m{_t('cli.plugin.command_error', error=str(e))}{_RST}")
+        else:
+            if cmd_name in {"theme", "skin"}:
+                self._refresh_live_skin()
 
     def _queue_skill_message(self, msg) -> None:
         if hasattr(self, '_pending_input'):

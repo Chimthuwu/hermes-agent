@@ -61,6 +61,17 @@
         "gateway/slash_commands.py"
       ],
       "behaviour": "Toggle free-response for the channel."
+    },
+    {
+      "name": "skin",
+      "kind": "SLASH",
+      "files": [
+        "cli.py",
+        "hermes_cli/cli_commands_mixin.py",
+        "hermes_cli/skin_engine.py",
+        "hermes_cli/skin_cmd.py"
+      ],
+      "behaviour": "Interactive /skin switches CLI/TUI theme immediately (style+accent refresh) and persists; /theme plugin command also refreshes live session."
     }
   ],
   "tests": [
@@ -75,6 +86,7 @@
     "tests/gateway/test_discord_voice_rekey.py",
     "tests/gateway/test_start_slash_command.py",
     "tests/agent/test_custom_runtime_fixes.py",
-    "tests/hermes_cli/test_custom_update_guard.py"
+    "tests/hermes_cli/test_custom_update_guard.py",
+    "tests/hermes_cli/test_*skin*.py"
   ]
 }

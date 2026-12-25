@@ -1554,7 +1554,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         _pr(f"  {_t('skin.set_to', name=new_skin, saved=saved)}")
         if self._apply_tui_skin_style():
             print(f"  {_t('skin.colors_updated')}")
-            self._print_live_banner()  # show the splash in the new skin
+            with suppress(Exception):  # decoration: never fail the skin change
+                self._print_live_banner()  # show the splash in the new skin
 
     def _compose_in_editor(self, initial_text: str = "") -> str:
         """Open ``$VISUAL``/``$EDITOR`` on a temp markdown file and return the saved buffer with

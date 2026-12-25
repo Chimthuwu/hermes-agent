@@ -1325,7 +1325,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             init_skin_from_config(load_config())
             _ACCENT.reset()
             if self._apply_tui_skin_style() and get_active_skin_name() != previous:
-                self._print_live_banner()  # show the splash in the new skin
+                with suppress(Exception):  # decoration: never fail the skin change
+                    self._print_live_banner()  # show the splash in the new skin
         except Exception:
             pass
 

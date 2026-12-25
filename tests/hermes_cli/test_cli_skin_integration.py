@@ -155,6 +155,13 @@ class TestCliSkinPromptIntegration:
 
         refresh.assert_not_called()
 
+    def test_refresh_live_skin_is_best_effort(self):
+        cli = _make_cli_stub()
+        # Should not raise even if config load fails
+        with patch("hermes_cli.config.load_config", side_effect=RuntimeError("broken")):
+            cli._refresh_live_skin()  # no exception
+
+
 
 class TestCompactBannerSkinIntegration:
 

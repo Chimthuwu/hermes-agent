@@ -1319,11 +1319,13 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         """
         try:
             from hermes_cli.config import load_config
-            from hermes_cli.skin_engine import init_skin_from_config
+            from hermes_cli.skin_engine import get_active_skin_name, init_skin_from_config
             from cli import _ACCENT
+            previous = get_active_skin_name()
             init_skin_from_config(load_config())
             _ACCENT.reset()
-            self._apply_tui_skin_style()
+            if self._apply_tui_skin_style() and get_active_skin_name() != previous:
+                self._print_live_banner()  # show the splash in the new skin
         except Exception:
             pass
 

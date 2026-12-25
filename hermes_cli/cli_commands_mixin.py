@@ -1551,9 +1551,10 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         set_active_skin(new_skin)
         _ACCENT.reset()  # re-resolve ANSI color for the new skin (_DIM is a fixed escape)
         saved = _t("skin.saved_suffix") if _save("display.skin", new_skin) else ""
-        _pr(f"  {_t('skin.set_to', name=new_skin, saved=saved)}", f"  {_t('skin.banner_note')}")
+        _pr(f"  {_t('skin.set_to', name=new_skin, saved=saved)}")
         if self._apply_tui_skin_style():
             print(f"  {_t('skin.colors_updated')}")
+            self._print_live_banner()  # show the splash in the new skin
 
     def _compose_in_editor(self, initial_text: str = "") -> str:
         """Open ``$VISUAL``/``$EDITOR`` on a temp markdown file and return the saved buffer with

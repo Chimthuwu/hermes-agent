@@ -155,6 +155,15 @@ class TestCliSkinPromptIntegration:
 
         refresh.assert_not_called()
 
+    def test_refresh_live_skin_shows_splash_only_when_skin_changes(self):
+        cli = _make_cli_stub()
+        set_active_skin("default")
+        with patch("hermes_cli.config.load_config", return_value={"display": {"skin": "ares"}}), \
+             patch.object(cli, "_print_live_banner") as splash:
+            cli._refresh_live_skin()
+            cli._refresh_live_skin()
+        splash.assert_called_once()
+
     def test_refresh_live_skin_is_best_effort(self):
         cli = _make_cli_stub()
         # Should not raise even if config load fails

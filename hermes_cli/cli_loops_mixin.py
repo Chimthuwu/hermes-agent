@@ -207,6 +207,14 @@ class CLILoopsMixin:
         out.erase_screen()
         out.cursor_goto(0, 0)
         out.flush()
+        self._print_live_banner()
+        _cprint(_fresh_start())
+        self._print_random_tip()
+
+    def _print_live_banner(self):
+        """Print the welcome splash into the running TUI's scrollback."""
+        from cli import ChatConsole, _build_compact_banner, get_tool_definitions
+        from hermes_cli.banner import build_welcome_banner
         cc = ChatConsole()
         # The banner plan startup uses (show_banner): a gateway session's banner is the new
         # session's snapshot (its tools, MCP included, and main's short label), never this
@@ -221,8 +229,6 @@ class CLILoopsMixin:
             tools = get_tool_definitions(enabled_toolsets=self.enabled_toolsets,
                                          disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
             build_welcome_banner(tools=tools, **plan.banner_kw)
-        _cprint(_fresh_start())
-        self._print_random_tip()
 
     def _cmd_title(self, cmd_original: str):
         from cli import _cprint

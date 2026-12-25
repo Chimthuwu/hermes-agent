@@ -1075,6 +1075,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 if guild_id not in adapter_self._voice_clients and not adapter_self._voice_panels.get(guild_id):
                     return
                 if member == adapter_self._client.user:
+                    if before.channel is not None and after.channel is None:
+                        adapter_self._schedule_voice_drop_cleanup(member.guild)
                     # The bot joining/leaving changes the panel's Voice channel field.
                     adapter_self.schedule_voice_panel_refresh(guild_id)
                     return
@@ -3216,7 +3218,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             listen_task = self._voice_listen_tasks.pop(guild_id, None)
             if listen_task:
                 listen_task.cancel()
-            guild = self._client.get_guild(guild_id) if self._client is not None else None
             captured_for = self._voice_text_channels.get(guild_id)
             for user_id, pcm_data in pending_inputs:
                 if self._voice_may_listen(guild_id, user_id):
@@ -3243,6 +3244,31 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 task.cancel()
             self._voice_text_channels.pop(guild_id, None)
             self._voice_sources.pop(guild_id, None)
+
+    def _schedule_voice_drop_cleanup(self, guild) -> None:
+        """The bot left VC without going through ``leave_voice_channel`` (manual disconnect, kick)."""
+        if guild.id in self._voice_clients:
+            task = asyncio.create_task(self._cleanup_dropped_voice(guild))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+    async def _cleanup_dropped_voice(self, guild, grace: float = 5.0) -> None:
+        """End the call if the bot is still out after ``grace``: the bound text channel must stop
+        being answered without a mention. The wait lets a library reconnect come back first."""
+        vc = self._voice_clients.get(guild.id)
+        await asyncio.sleep(grace)
+        still_in = getattr(getattr(guild, "me", None), "voice", None)
+        if vc is None or self._voice_clients.get(guild.id) is not vc or getattr(still_in, "channel", None):
+            return
+        text_ch_id = self._voice_text_channels.get(guild.id)
+        logger.info("[%s] Disconnected from voice outside /voice leave (guild=%d); ending the call",
+                    self.name, guild.id)
+        await self.leave_voice_channel(guild.id)
+        if self._on_voice_disconnect and text_ch_id:
+            try:
+                self._on_voice_disconnect(str(text_ch_id))
+            except Exception:
+                logger.warning("Voice disconnect cleanup failed", exc_info=True)
 
     async def play_in_voice_channel(self, guild_id: int, audio_path: str) -> bool:
         """Play audio in the VC: via the mixer (layered over the ambient bed, ducking it)
@@ -3441,7 +3467,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def _recently_spoken(self, guild_id: int) -> str:
         spoken = getattr(self, "_voice_spoken_map", {}).get(guild_id, {})
         cutoff = time.monotonic() - self.ECHO_MEMORY_SECONDS
-        for text in [t for t, at in spoken.items() if at < cutoff]:
+        for text in [s for s, at in spoken.items() if at < cutoff]:
             spoken.pop(text)
         return " ".join(spoken)
 

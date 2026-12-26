@@ -26,6 +26,7 @@ class SkinConfig:
     tool_prefix: str = "┊"
     tool_emojis: dict[str, str] = field(default_factory=dict)  # per-tool emoji overrides
     banner_logo: str = ""    # Rich-markup ASCII art logo (replaces HERMES_AGENT_LOGO)
+    banner_logo_alternates: list[str] = field(default_factory=list)  # CLI splash takes turns with these
     banner_hero: str = ""    # Rich-markup hero art (replaces HERMES_CADUCEUS)
     custom_css: str = ""     # Raw CSS injected as a <style> tag on the desktop GUI (32 KiB cap)
 
@@ -404,6 +405,7 @@ def _build_skin_config(data: dict[str, Any]) -> SkinConfig:
         spinner=merged("spinner"), branding=merged("branding"),
         tool_prefix=data.get("tool_prefix", default.get("tool_prefix", "┊")),
         tool_emojis=section("tool_emojis"), banner_logo=data.get("banner_logo", ""),
+        banner_logo_alternates=[x for x in data.get("banner_logo_alternates") or [] if isinstance(x, str)],
         banner_hero=data.get("banner_hero", ""),
         custom_css=str(data.get("customCSS", "")).strip()[:32768])
 

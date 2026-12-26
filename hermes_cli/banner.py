@@ -678,6 +678,30 @@ def _banner_skill_lines(skills_by_category: dict[str, list[str]], skills_enabled
     return lines
 
 
+def _next_logo(skin) -> Optional[str]:
+    """The skin's splash logo. With ``banner_logo_alternates``, each splash takes the next one."""
+    logo = getattr(skin, "banner_logo", None)
+    alternates = getattr(skin, "banner_logo_alternates", None)
+    if not alternates:
+        return logo
+    from rich.text import Text
+    columns = shutil.get_terminal_size().columns
+
+    def _fits(markup: str) -> bool:
+        return all(Text(line).cell_len <= columns for line in Text.from_markup(markup).plain.split("\n"))
+    logos = [x for x in (logo, *alternates) if x and _fits(x)]
+    if not logos:
+        return " "  # a wrapped logo is unreadable, and the default one is not this skin's
+    path = get_hermes_home() / "cache" / "banner_logo_turn"
+    turn = _quiet(lambda: int(path.read_text(encoding="utf-8")), 0)
+
+    def _remember():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(turn + 1), encoding="utf-8")
+    _quiet(_remember)
+    return logos[turn % len(logos)]
+
+
 def build_welcome_banner(
     console: "Console", model: str, cwd: str, tools: list[dict] | None = None, enabled_toolsets: list[str] | None = None,
     session_id: str | None = None, get_toolset_for_tool=None, context_length: int | None = None, provider: str | None = None,
@@ -767,6 +791,6 @@ def build_welcome_banner(
         border_style=_skin_color("banner_border", "#CD7F32"), padding=(0, 2))
     console.print()
     if shutil.get_terminal_size().columns >= 95:
-        console.print(getattr(_bskin, "banner_logo", None) or HERMES_AGENT_LOGO)
+        console.print(_next_logo(_bskin) or HERMES_AGENT_LOGO)
         console.print()
     console.print(outer_panel)

@@ -76,6 +76,37 @@ def test_build_welcome_banner_does_not_center_pad_hero_art():
     assert hero_line.startswith("\u2502  \u2800X"), repr(hero_line)
 
 
+def test_banner_logo_is_printed_after_panel_and_right_aligned():
+    """The splash logo belongs under the panel, right-aligned to the panel edge."""
+    import io
+    import os
+    from types import SimpleNamespace
+
+    logo = "[red]CHIMTHUWU[/]"
+    skin = SimpleNamespace(banner_hero="", banner_logo=logo, banner_logo_alternates=[])
+    buf = io.StringIO()
+    with (
+        patch.object(tool_schemas, "check_tool_availability", return_value=([], [])),
+        patch.object(banner, "get_available_skills", return_value={}),
+        patch.object(banner, "get_update_result", return_value=None),
+        patch.object(banner, "get_latest_release_tag", return_value=None),
+        patch.object(tools.mcp.manager, "get_mcp_status", return_value=[]),
+        patch.object(banner, "_active_skin", return_value=skin),
+        patch.object(banner, "_next_logo", return_value=logo),
+        patch.object(banner.shutil, "get_terminal_size", return_value=os.terminal_size((100, 40))),
+    ):
+        console = Console(file=buf, force_terminal=False, color_system=None, width=100)
+        banner.build_welcome_banner(console=console, model="m", cwd="/tmp", tools=[],
+                                    enabled_toolsets=[], provider="auto")
+
+    lines = buf.getvalue().splitlines()
+    panel_idx = next(i for i, line in enumerate(lines) if "Hermes Agent" in line)
+    logo_idx = next(i for i, line in enumerate(lines) if "CHIMTHUWU" in line)
+    assert logo_idx > panel_idx
+    logo_line = lines[logo_idx]
+    panel_line = lines[panel_idx]
+    assert len(logo_line.rstrip()) == len(panel_line.rstrip())
+
 def test_baked_banner_uses_live_identity(monkeypatch):
     from hermes_cli import banner, version_info
 

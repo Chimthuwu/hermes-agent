@@ -789,8 +789,10 @@ def build_welcome_banner(
     outer_panel = Panel(
         layout_table, title=f"[bold {_skin_color('banner_title', '#FFD700')}]{version_label}[/]",
         border_style=_skin_color("banner_border", "#CD7F32"), padding=(0, 2))
-    console.print()
-    if shutil.get_terminal_size().columns >= 95:
-        console.print(_next_logo(_bskin) or HERMES_AGENT_LOGO)
-        console.print()
     console.print(outer_panel)
+    if shutil.get_terminal_size().columns >= 95:
+        logo = _next_logo(_bskin) or HERMES_AGENT_LOGO
+        logo_width = console.measure(logo).maximum
+        console.print()
+        console.print(logo, justify="right", width=max(console.width, logo_width))
+        console.print()
